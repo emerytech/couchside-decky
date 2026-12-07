@@ -136,6 +136,18 @@ def _plugin_dir() -> str:
     return os.environ.get("DECKY_PLUGIN_DIR", os.path.dirname(os.path.abspath(__file__)))
 
 
+def _install_saber_sounds(pdir, pw):
+    """Install packaged defaults as the player, preserving all custom cue files."""
+    dest = os.path.join(pw.pw_dir, ".local", "share", "couchside", "bundled-crimson-saber")
+    identity = dict(user=pw.pw_uid, group=pw.pw_gid, extra_groups=[])
+    subprocess.run(["mkdir", "-p", dest], check=True, **identity)
+    for cue in ("ignition", "deactivation", "deactivation-menu"):
+        name = cue + ".wav"
+        with open(os.path.join(pdir, "defaults", "crimson-saber", name), "rb") as source:
+            subprocess.run(["install", "-m", "0644", "/dev/stdin", os.path.join(dest, name)],
+                           stdin=source, check=True, **identity)
+
+
 def _daemon_version(path: str):
     """Parse the top-level `VERSION = "x.y.z"` string from a couchsided.py file.
     Returns the version string, or None if the file is missing/unreadable or has
@@ -885,6 +897,7 @@ class Plugin:
             if vendored and (installed is None or _ver_gt(vendored, installed)):
                 _run(["python3", "-m", "py_compile", src_daemon], check=True)
                 os.makedirs(install_dir, exist_ok=True)
+                _install_saber_sounds(pdir, pw)
                 shutil.copyfile(src_daemon, dst_daemon)
                 os.chmod(dst_daemon, 0o755)
                 _chown(install_dir, pw.pw_uid, pw.pw_gid, recursive=True)
@@ -1032,6 +1045,7 @@ class Plugin:
             log.info("couchside: keeping installed service %s (newer than vendored %s)",
                      installed_ver, vendored_ver)
         else:
+            _install_saber_sounds(pdir, pw)
             shutil.copyfile(src_daemon, dst_daemon)
         os.chmod(dst_daemon, 0o755)
         # Aerial-screensaver player (optional: only bundled in plugin >= 0.2.10).
