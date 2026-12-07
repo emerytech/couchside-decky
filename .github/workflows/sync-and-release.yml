@@ -75,6 +75,10 @@ jobs:
             grep -q -- "$ph" defaults/couchside.service \
               || { echo "unit template lost placeholder $ph" >&2; exit 1; }
           done
+          mkdir -p defaults/crimson-saber
+          for cue in ignition deactivation deactivation-menu; do
+            curl -fsSL "https://raw.githubusercontent.com/emerytech/couchside/main/agent/crimson-saber/$cue.wav" -o "defaults/crimson-saber/$cue.wav"
+          done
           # Aerial-screensaver player the agent's /api/screensaver drives.
           # Optional in older mains; required to parse when present.
           if curl -fsSL \
@@ -101,7 +105,7 @@ jobs:
           # config.json to a user-owned path) touches only the unit, and without
           # it here the scheduled run would see "unchanged" and never ship the fix.
           git diff --quiet -- defaults/couchsided.py defaults/couchside-screensaver.sh \
-            defaults/couchside.service || agent_changed=true
+            defaults/couchside.service defaults/crimson-saber || agent_changed=true
           release=false
           case "${{ github.event_name }}" in
             push|repository_dispatch|workflow_dispatch) release=true ;;
@@ -191,7 +195,7 @@ jobs:
         run: |
           git config user.name  "couchside-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add defaults/couchsided.py defaults/couchside.service package.json
+          git add defaults/couchsided.py defaults/couchside.service defaults/crimson-saber package.json
           git add defaults/couchside-screensaver.sh 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "nothing to commit"
