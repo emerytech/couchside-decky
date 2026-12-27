@@ -17,8 +17,10 @@ supervises it for you.
   enables `couchside.service`, and installs the scoped, `visudo`-validated
   sudoers rule plus the `/dev/uinput` udev rule the virtual gamepad needs.
   It is a faithful port of the box installer (`install.sh`), minus the terminal.
-- Pairing QR in Game Mode: scan it with your phone. Host, port, and token are
-  shown alongside it.
+- Scan the Game Mode pairing QR with your phone. For secure connections it
+  includes the running service's current certificate fingerprint and HTTPS
+  port. If the service is restarting or its details are incomplete, the panel
+  hides the code and retries every five seconds. Keep the code and token private.
 - Status: running state, service version, port.
 - Manage: restart the service, regenerate the token, uninstall.
 

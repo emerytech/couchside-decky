@@ -11,7 +11,7 @@ import {
   showModal,
 } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FaCouch, FaDownload, FaRotate, FaKey, FaTrash } from "react-icons/fa6";
 import { QRCodeSVG } from "qrcode.react";
 
@@ -36,14 +36,36 @@ function Content() {
   const [pairing, setPairing] = useState<Pairing | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [upd, setUpd] = useState<UpdateCheck | null>(null);
+  const refreshId = useRef(0);
+  const changingService = useRef(false);
 
   const refresh = async () => {
+    if (changingService.current) return;
+    const id = ++refreshId.current;
+    // The backend bounds each probe to two seconds. Also hide a stale QR if
+    // Decky's bridge itself never answers, before the next five-second poll.
+    const deadline = setTimeout(() => {
+      if (id === refreshId.current) {
+        ++refreshId.current;
+        setPairing({ ok: false });
+      }
+    }, 4500);
     try {
       const s = await bStatus();
+      if (id !== refreshId.current) return;
       setStatus(s);
-      if (s.installed) setPairing(await bPairing());
-    } catch (e) {
-      setStatus({ installed: false, running: false, port: 8787 });
+      if (!s.installed || !s.running) {
+        setPairing(null);
+        return;
+      }
+      setPairing(current => current?.port === s.port ? current : null);
+      const next = await bPairing();
+      if (id === refreshId.current) setPairing(next.ok && next.port === s.port ? next : { ok: false });
+    } catch {
+      // A failed poll must neither leave a stale code nor offer a reinstall.
+      if (id === refreshId.current) setPairing({ ok: false });
+    } finally {
+      clearTimeout(deadline);
     }
   };
 
@@ -58,13 +80,17 @@ function Content() {
     // the GitHub API (60 req/h unauthenticated) and a new release mid-session
     // is rare — reopening the panel after a Decky restart re-checks anyway.
     bCheckUpdate().then(setUpd).catch(() => {});
-    return () => clearInterval(timer);
+    return () => { ++refreshId.current; clearInterval(timer); };
   }, []);
 
   // busy is null or the one active action's label: non-null disables all
   // buttons (actions are mutually exclusive), and === label picks that button's
   // spinner text.
   const withBusy = async (label: string, fn: () => Promise<Result>, ok: string) => {
+    if (changingService.current) return;
+    changingService.current = true;
+    ++refreshId.current;
+    setPairing(null);
     setBusy(label);
     try {
       const r = await fn();
@@ -72,6 +98,7 @@ function Content() {
     } catch (e) {
       toaster.toast({ title: "Couchside", body: `Error: ${e}` });
     } finally {
+      changingService.current = false;
       setBusy(null);
       await refresh();
     }
@@ -101,7 +128,9 @@ function Content() {
     return (
       <PanelSection title="Couchside">
         <PanelSectionRow>
-          <Spinner style={{ width: 24, height: 24 }} />
+          {pairing && !pairing.ok
+            ? <Field label="Waiting for Couchside" focusable={false}>Retrying automatically.</Field>
+            : <Spinner style={{ width: 24, height: 24 }} />}
         </PanelSectionRow>
       </PanelSection>
     );
@@ -165,7 +194,16 @@ function Content() {
         </PanelSectionRow>
       </PanelSection>
 
-      {pairing?.ok && pairing.pair_url && (
+      {busy === null && pairing && !pairing.ok && (
+        <PanelSection title="Pair your phone">
+          <PanelSectionRow>
+            <Field label="Waiting for pairing details" focusable={false}>
+              Retrying automatically. If this continues, restart the Couchside service.
+            </Field>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+      {busy === null && status.running && pairing?.ok && pairing.pair_url && (
         <PanelSection title="Pair your phone">
           <PanelSectionRow>
             <div style={{ display: "flex", justifyContent: "center", padding: "8px 0" }}>

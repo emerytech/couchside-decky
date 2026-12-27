@@ -25,6 +25,9 @@ jobs:
           node scripts/test-steam-themes-renderer.cjs
           node scripts/test-theme-hub.cjs
           node scripts/test-theme-layouts.cjs
+          node scripts/test-pairing-ui.cjs
           python3 scripts/test-steam-themes.py
           python3 scripts/test-controller-health.py
+          python3 scripts/test-pairing.py
+          python3 scripts/test-token-mirror.py
       - run: pnpm build
