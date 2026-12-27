@@ -38,6 +38,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 from urllib.parse import quote
 
@@ -359,6 +360,9 @@ def _controller_health(port, running):
             allowed = {"device_missing", "access_denied", "creation_failed", "accessible", "unknown"}
             if isinstance(result, dict) and result.get("state") in allowed:
                 return {"state": result["state"]}
+        except urllib.error.HTTPError as exc:
+            # Redirects and other non-2xx responses still own a socket.
+            exc.close()
         except Exception:
             pass
     # Root's access and Unix mode bits cannot establish the service's actual
