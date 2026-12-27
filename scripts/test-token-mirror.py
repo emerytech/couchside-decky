@@ -28,6 +28,7 @@ import os
 import stat
 import sys
 import tempfile
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("main", os.environ.get("MAIN_PY", os.path.join(ROOT, "main.py")))
@@ -206,7 +207,12 @@ def test_symlinked_config_not_chowned_on_load(canon, mirror, root):
 # ---- get_pairing -----------------------------------------------------------
 
 def _pairing():
-    return asyncio.run(m.Plugin().get_pairing())
+    # This suite isolates token precedence. Never contact the host's real service.
+    with patch.object(m, "_run") as run, patch.object(m, "_hostname_short", return_value="fixture"), \
+            patch.object(m, "_lan_ip", return_value=""), \
+            patch.object(m, "_local_ping", return_value={"version": "2.9.87"}):
+        run.return_value.returncode = 0
+        return asyncio.run(m.Plugin().get_pairing())
 
 
 def test_pairing_canonical(canon, mirror, root):

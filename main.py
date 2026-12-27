@@ -23,6 +23,8 @@ Frontend-callable methods:
 
 import errno
 import hashlib
+import http.client
+import ipaddress
 import json
 import time
 import asyncio
@@ -36,7 +38,9 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 try:
     import decky  # provided by Decky Loader at runtime
@@ -298,10 +302,9 @@ def _target_user() -> str:
         "and the input group are never granted to the wrong user.")
 
 
-def _run(cmd, check=False):
+def _run(cmd, check=False, *, timeout=None):
     """Run cmd and return the CompletedProcess. check=True raises RuntimeError
-    on nonzero exit; otherwise never raises, so callers can probe .returncode
-    directly."""
+    on nonzero exit. A caller-specified timeout raises TimeoutExpired."""
     log.info("couchside: run %s", " ".join(cmd))
     # Decky's plugin loader is a PyInstaller bundle: it points LD_LIBRARY_PATH at
     # its own bundled libs (an older libcrypto), and we inherit that. A system
@@ -315,7 +318,7 @@ def _run(cmd, check=False):
         env["LD_LIBRARY_PATH"] = orig
     else:
         env.pop("LD_LIBRARY_PATH", None)
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)} failed ({p.returncode}): {p.stderr.strip()}")
     return p
@@ -336,6 +339,11 @@ def _chown(path, uid, gid, recursive=False):
                     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _controller_health(port, running):
     if not running:
         return {"state": "service_stopped"}
@@ -346,12 +354,15 @@ def _controller_health(port, running):
                 f"http://127.0.0.1:{port}/api/controller-health",
                 headers={"Authorization": "Bearer " + token})
             # Never route a local pairing token through an environment proxy.
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(req, timeout=2) as r:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(req, timeout=0.75) as r:
                 result = json.loads(r.read(4096))
             allowed = {"device_missing", "access_denied", "creation_failed", "accessible", "unknown"}
             if isinstance(result, dict) and result.get("state") in allowed:
                 return {"state": result["state"]}
+        except urllib.error.HTTPError as exc:
+            # Redirects and other non-2xx responses still own a socket.
+            exc.close()
         except Exception:
             pass
     # Root's access and Unix mode bits cannot establish the service's actual
@@ -684,6 +695,145 @@ def _hostname_short() -> str:
         except Exception:
             continue
     return "localhost"
+
+
+def _pairing_config():
+    """Read only the HTTP port and explicit TLS preference. Never use a saved pin."""
+    try:
+        fd = os.open(CONFIG_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return PORT_DEFAULT, None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("invalid config")
+        data = f.read(2**20 + 1)
+    if len(data) > 2**20:
+        raise ValueError("oversized config")
+    cfg = json.loads(data)
+    if not isinstance(cfg, dict):
+        raise ValueError("invalid config")
+    port = cfg.get("port")
+    if port is None:
+        port = PORT_DEFAULT
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid port")
+    tls = cfg.get("tls")
+    enabled = tls.get("enabled") if isinstance(tls, dict) else None
+    return port, enabled if type(enabled) is bool else None
+
+
+def _local_ping(port):
+    """Use the local public ping, with no credentials, proxy or redirects."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.75)
+    try:
+        conn.request("GET", "/api/ping")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError("agent unavailable")
+        body = response.read(4097)
+        if len(body) > 4096:
+            raise ValueError("invalid ping")
+        ping = json.loads(body)
+    finally:
+        conn.close()
+    if (not isinstance(ping, dict) or ping.get("ok") is not True
+            or ping.get("app") not in ("couchside-agent", "couchpilot-agent", "rescue-agent")
+            or not isinstance(ping.get("version"), str)
+            or not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", ping["version"])):
+        raise ValueError("unrecognized agent")
+    if ping["app"] != "couchside-agent" and _ver_tuple(ping["version"]) > (2, 1, 0):
+        raise ValueError("invalid legacy service")
+    # Early versions lacked the host field. Never use the ping's host or IP
+    # to choose the destination, even if the service supplies both.
+    if ("host" in ping or _ver_tuple(ping["version"]) >= (2, 9, 86)) and ping.get("host") != _hostname_short():
+        raise ValueError("wrong agent host")
+    if ping.get("config_ok", True) is not True:
+        raise ValueError("agent configuration failed")
+    return ping
+
+
+def _pairing_snapshot():
+    try:
+        return _pairing_details()
+    except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError, RecursionError):
+        return dict(_PAIRING_UNAVAILABLE)
+
+
+async def _panel_probe(owner, slot, probe):
+    # Bound each status/QR poll, including a server that dribbles bytes without
+    # reaching a socket timeout. Don't queue workers, or publish a late result.
+    task = getattr(owner, slot, None)
+    if task is not None and not task.done():
+        raise asyncio.TimeoutError()
+    task = asyncio.create_task(asyncio.to_thread(probe))
+    setattr(owner, slot, task)
+    return await asyncio.wait_for(asyncio.shield(task), timeout=2)
+
+
+def _status_snapshot():
+    installed = os.path.exists(UNIT_DST)
+    running = _run(["systemctl", "is-active", "--quiet", "couchside.service"], timeout=1).returncode == 0
+    port, _ = _pairing_config()
+    version = None
+    health = {"state": "unknown" if running else "service_stopped"}
+    if running:
+        try:
+            version = _local_ping(port)["version"]
+            health = _controller_health(port, running)
+        except (OSError, ValueError, http.client.HTTPException, RecursionError):
+            pass
+    return {"installed": installed, "running": running, "port": port,
+            "agent_version": version, "uinput_ready": health["state"] == "accessible",
+            "controller_health": health}
+
+
+_PAIRING_UNAVAILABLE = {"ok": False, "error": "Waiting for pairing details from the local service."}
+
+
+def _pairing_ip():
+    # The phone accepts only LAN / link-local / CGNAT fallback addresses.
+    # Omit a public default route from the fragment altogether.
+    try:
+        address = ipaddress.IPv4Address(_lan_ip())
+    except ValueError:
+        return ""
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"):
+        if address in ipaddress.IPv4Network(network):
+            return str(address)
+    return ""
+
+
+def _pairing_details():
+    # Prefer /etc, then the strict mirror the agent uses after a SteamOS update.
+    token = _read_token(TOKEN_FILE) or _read_token(_token_mirror(), strict=True)
+    if not token:
+        return {"ok": False, "error": "not installed yet"}
+    if not re.fullmatch(r"[!-~]{8,256}", token):
+        raise ValueError("invalid token")
+    if _run(["systemctl", "is-active", "--quiet", "couchside.service"], timeout=1).returncode:
+        raise ValueError("service stopped")
+    port, enabled = _pairing_config()
+    ping = _local_ping(port)
+    short = _hostname_short()
+    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", short):
+        raise ValueError("check local agent")
+    host = short + ".local"
+    # Keep the agent's #fragment format. Never send the token to a web server.
+    url = f"https://couchside.tv/pair#host={host}&port={port}&token={quote(token, safe='')}"
+    ip = _pairing_ip()
+    if ip:
+        url += "&ip=" + quote(ip, safe="")
+    if any(k in ping for k in ("tls_port", "tls_fp", "tls_spki")):
+        secure_port, fp = ping.get("tls_port"), ping.get("tls_fp")
+        if (type(secure_port) is not int or not 1 <= secure_port <= 65535
+                or secure_port == port or not isinstance(fp, str)
+                or not re.fullmatch(r"[A-Fa-f0-9]{64}", fp)):
+            raise ValueError("incomplete TLS details")
+        url += f"&tlsport={secure_port}&fp={fp.lower()}"
+    elif enabled is True or (enabled is None and _ver_tuple(ping["version"]) >= (2, 9, 88)):
+        # TLS is on by default since 2.9.88. Its listener may be restarting.
+        raise ValueError("waiting for TLS")
+    return {"ok": True, "host": host, "port": port, "token": token, "pair_url": url}
 
 
 def _gen_config(have_sddm: bool, have_kodi: bool) -> dict:
@@ -1194,20 +1344,7 @@ class Plugin:
 
     # ---- status ----------------------------------------------------------
     async def status(self):
-        installed = os.path.exists(UNIT_DST)
-        running = _run(["systemctl", "is-active", "--quiet", "couchside.service"]).returncode == 0
-        port = _read_port()
-        version = None
-        if running:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=2) as r:
-                    version = json.loads(r.read().decode()).get("version")
-            except Exception:
-                pass
-        health = _controller_health(port, running)
-        return {"installed": installed, "running": running, "port": port,
-                "agent_version": version, "uinput_ready": health["state"] == "accessible",
-                "controller_health": health}
+        return await _panel_probe(self, "_status_task", _status_snapshot)
 
     # ---- pairing (for the QR) -------------------------------------------
     async def report_theme_ui(self, state, detail=""):
@@ -1400,23 +1537,10 @@ class Plugin:
                 "ui": getattr(self, "_theme_ui", None)}
 
     async def get_pairing(self):
-        # Canonical first, then the agent's mirror (agent >= 2.9.114): when an OS
-        # update dropped /etc/couchside/token, the mirror is exactly what the agent
-        # is serving, and without this fallback the QR would be dead precisely
-        # when the box needs re-showing it.
-        token = _read_token(TOKEN_FILE) or _read_token(_token_mirror(), strict=True)
-        if not token:
-            return {"ok": False, "error": "not installed yet"}
-        port = _read_port()
-        host = f"{_hostname_short()}.local"
-        # HTTPS relaunch link; token rides the #fragment so it never hits the web server.
-        pair_url = f"https://couchside.tv/pair#host={host}&port={port}&token={token}"
-        # Ship the raw LAN IP too: the .local host is mDNS and may not resolve
-        # where mDNS is blocked, so the phone can fall back to &ip=. Keep both.
-        ip = _lan_ip()
-        if ip:
-            pair_url += f"&ip={ip}"
-        return {"ok": True, "host": host, "port": port, "token": token, "pair_url": pair_url}
+        try:
+            return await _panel_probe(self, "_pairing_task", _pairing_snapshot)
+        except asyncio.TimeoutError:
+            return dict(_PAIRING_UNAVAILABLE)
 
     # ---- actions ---------------------------------------------------------
     async def restart_agent(self):
