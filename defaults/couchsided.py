@@ -13897,7 +13897,7 @@ _MEDIA_ROOTS = ("/run/media", "/media")
 
 _UTILITY_META = {
     "openpuck": {
-        "label": "OpenPuck receiver",
+        "label": "OpenPuck receiver", "serial_guard": True,
         "description": "Inspect, pair, test and flash your OpenPuck receiver.",
     },
     "cec": {
@@ -18266,7 +18266,7 @@ def _op_public_device(ident, data, devices):
 
 def _op_validate_edit(body):
     action = body.get('action')
-    names = {'rename': {'name'}, 'forget': set(), 'swap': set(),
+    names = {'rename': {'name'}, 'forget': set(), 'swap': set(), 'restore': set(),
              'pair': {'controller', 'controller_slot'}, 'reboot': set()}
     if not isinstance(action, str) or action not in names:
         return False
@@ -18316,6 +18316,65 @@ def _op_edit_steps(before, body):
     raise ValueError('Unsupported pairing action.')
 
 
+def _op_swap_path(serial):
+    return os.path.join(os.path.dirname(_openpuck_cache_path()), 'pairing-backups',
+                        'pending-swap-' + _op_serial(serial) + '.json')
+
+
+def _op_save_swap(data, target):
+    """Durably save both records before the first write can displace a bond."""
+    path = _op_swap_path(data['serial'])
+    folder = os.path.dirname(path)
+    records = [r['record'] for r in data['slots']]
+    checksum = hashlib.sha256(data['serial'].encode() + bytes([target]) + b''.join(records)).hexdigest()
+    fd, temp = tempfile.mkstemp(dir=folder)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(dict(serial=data['serial'], target=target, checksum=checksum,
+                           records=[r.hex() for r in records]), f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+        if sys.platform.startswith('linux'):
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _op_swap_recovery(data):
+    # Use the HID serial across wireless/USB reconnects. Only the exact
+    # duplicated intermediate table permits restoring the one displaced slot.
+    if data['kind'] != 'controller':
+        return None
+    current = [r['record'] for r in data['slots']]
+    if current[0] != current[1] or not any(current[0][:8]):
+        return None
+    try:
+        with open(_op_swap_path(data['serial']), 'rb') as f:
+            payload = f.read(512)
+            if len(payload) >= 512:
+                return None
+            pending = json.loads(payload)
+        target = pending['target']
+        if (pending['serial'] != data['serial'] or type(target) is not int or target not in (0, 1)
+                or not isinstance(pending['records'], list) or len(pending['records']) != 2):
+            return None
+        original = [bytes.fromhex(r) for r in pending['records']]
+        checksum = hashlib.sha256(data['serial'].encode() + bytes([target]) + b''.join(original)).hexdigest()
+        if (all(len(r) == 24 and any(r[:8]) for r in original)
+                and checksum == pending['checksum']
+                and original[0][:8] != original[1][:8] and current == [original[1-target]] * 2):
+            return target, original[target]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def _op_backup(data):
     folder = os.path.join(os.path.dirname(_openpuck_cache_path()), 'pairing-backups')
     os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -18324,20 +18383,37 @@ def _op_backup(data):
         json.dump(data, f, default=lambda b: list(b))
 
 
-def _op_apply_edit(devices, before, body, mock):
+def _op_apply_edit(devices, before, body, mock, recoveries):
     ids = {body['device']}
     if body['action'] == 'pair':
         ids.add(body['controller'])
     if any(d not in before or d not in devices or devices[d][0] != before[d] for d in ids):
         raise ValueError('Devices or pairing slots changed. Refresh and review again.')
-    steps = _op_edit_steps(before, body)
+    device, action = body['device'], body['action']
+    data = before[device]
+    recovery = None if mock else _op_swap_recovery(data)
+    if recovery != recoveries.get(device):
+        raise ValueError('Recovery changed. Refresh and review again.')
+    if action == 'restore':
+        if not recovery or body['slot'] != recovery[0] + 1:
+            raise ValueError('No matching interrupted swap. Refresh and review again.')
+        steps = [(device, recovery[0], recovery[1])]
+    else:
+        if recovery and action != 'reboot':
+            raise ValueError('Restore the interrupted swap before editing these slots.')
+        steps = _op_edit_steps(before, body)
     if not steps:
         if not mock:
             d, handles = devices[body['device']]
             handles[0].command(0x95, b'\x52\xaf\x27\xa4' if d.get('via') else b'')
         return {'message': 'Controller restart requested. Refresh after it reconnects.'}
+    swapping = action == 'swap' and all(r['used'] for r in data['slots'])
+    if swapping and steps[0][2][:8] == steps[1][2][:8]:
+        raise ValueError('These slots already contain the same pairing.')
     if not mock:
         _op_backup({d: before[d] for d in ids})
+        if swapping:
+            _op_save_swap(data, steps[0][1])
     expected = {d: [dict(r) for r in before[d]['slots']] for d in ids}
     try:
         for d, i, value in steps:
@@ -18362,9 +18438,17 @@ def _op_apply_edit(devices, before, body, mock):
             if [r['record'] for r in actual] != [r['record'] for r in expected[d]]:
                 raise OSError('Slot readback did not match.')
     except (ValueError, OSError) as e:
+        if swapping or recovery:
+            raise OSError('Swap incomplete. Reconnect by USB and read slots. If offered, choose Restore interrupted swap.') from e
         raise OSError('Change incomplete. A private backup was saved. Reconnect by USB and refresh both devices before retrying.') from e
+    if not mock and (swapping or recovery):
+        try:
+            os.unlink(_op_swap_path(before[device]['serial']))
+        except FileNotFoundError:
+            pass
     return {'message': {'forget': 'Slot cleared on this device only. The other device still remembers it.',
                         'rename': 'Pairing name saved and verified.',
+                        'restore': 'Original controller pairings restored and verified. Restart the controller.',
                         'swap': 'Controller slots updated. Power cycle the controller to use the new order.',
                         'pair': 'Both records verified. Power on with Steam + A + %s to use this puck.' %
                                 ('R1' if body.get('controller_slot') == 1 else 'L1')}[body['action']]}
@@ -18394,7 +18478,7 @@ def _op_advanced(op, body, mock):
         else:
             devices, notices, owned = _op_discover_pairings()
         if op == 'edit_pairing':
-            return _op_apply_edit(devices, plan['before'], body, mock)
+            return _op_apply_edit(devices, plan['before'], body, mock, plan['recoveries'])
         token = secrets.token_urlsafe(24)
         for old in list(_OP_EDIT_PLANS):
             if _OP_EDIT_PLANS[old]['expires'] <= time.monotonic():
@@ -18402,9 +18486,15 @@ def _op_advanced(op, body, mock):
         if len(_OP_EDIT_PLANS) >= 8:
             del _OP_EDIT_PLANS[next(iter(_OP_EDIT_PLANS))]
         import copy
-        _OP_EDIT_PLANS[token] = dict(expires=time.monotonic()+120, mock=mock,
+        recoveries = {} if mock else {d: _op_swap_recovery(data) for d, (data, _) in devices.items()}
+        public = [_op_public_device(d, data, devices) for d, (data, _) in devices.items()]
+        for item in public:
+            recovery = recoveries.get(item['id'])
+            if recovery:
+                item['restore_slot'] = recovery[0] + 1
+        _OP_EDIT_PLANS[token] = dict(expires=time.monotonic()+120, mock=mock, recoveries=recoveries,
                                      before={d: copy.deepcopy(data) for d, (data, _) in devices.items()})
-        return {'devices': [_op_public_device(d, data, devices) for d, (data, _) in devices.items()],
+        return {'devices': public,
                 'notices': notices, 'confirmation': token, 'expires_in': 120}
     finally:
         for hid in owned:
@@ -18412,8 +18502,8 @@ def _op_advanced(op, body, mock):
 
 
 
-def _op_inspect():
-    item = _op_one_puck()
+def _op_inspect(serial=None):
+    item = _op_one_puck(serial)
     usb = _OpUSB(item)
     try:
         result = _op_status(usb.request([1]))
@@ -18563,7 +18653,7 @@ def _op_action(op, body, mock=False):
                 usb.transfer(bytes([0x0c]))
             finally:
                 usb.close()
-            result = {'message': 'Bootloader requested. Mount NICENANO in your file manager if needed, then use the existing Flash button.'}
+            result = {'expected_serial': body['serial'], 'message': 'Bootloader requested. Mount NICENANO in your file manager if needed, then use the existing Flash button.'}
         return 200, dict(result, ok=True)
     except (OSError, ValueError) as e:
         return 200, {'ok': False, 'error': str(e)}
@@ -18572,6 +18662,8 @@ def _op_action(op, body, mock=False):
 
 
 def _op_mock(op, body):
+    if op == 'bootloader':
+        return {'expected_serial': body['serial'], 'message': 'Mock bootloader requested.'}
     if op == 'inspect':
         return {'serial': 'TESTPUCK', 'build': '0.9.40', 'protocol': 19, 'dirty': False,
                 'connected': True, 'new_reports': 250,
@@ -18603,8 +18695,80 @@ def _op_reboot_write_error(err, written, total, phase, platform):
         (platform == 'win32' and phase == 'syncing' and err in (9, 22)))
 
 
-def real_openpuck_flash(variant='pinned'):
-    """Use the existing firmware resolver; success requires a full write and a new USB puck.
+def _op_serial_from_device_id(device_id):
+    # nRF52 UF2 advertises both DEVICEID words. OpenPuck/identity.cpp
+    # generates its Steam serial from the low 20 bits of their XOR.
+    if not re.fullmatch(r'[0-9A-Fa-f]{16}', device_id):
+        raise ValueError('Cannot identify the USB bootloader. Reconnect the board and retry.')
+    return 'FXB99602%05X' % ((int(device_id[:8], 16) ^ int(device_id[8:], 16)) & 0xfffff)
+
+
+def _op_dfu_id(mount):
+    """Resolve only the USB device backing this mount, never a sibling or a hub."""
+    if sys.platform == 'win32':
+        if not re.fullmatch(r'[A-Za-z]:\\', mount):
+            raise ValueError('Expected a removable drive letter.')
+        # USBSTOR instance IDs on composite nice!nano boards are not serials.
+        # Follow the selected disk to its USB parent, past the MI_nn interface.
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$drive = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='@DRIVE@:'"
+$disks = @($drive | Get-CimAssociatedInstance -Association Win32_LogicalDiskToPartition |
+    Get-CimAssociatedInstance -Association Win32_DiskDriveToDiskPartition)
+if ($disks.Count -ne 1 -or $disks[0].PNPDeviceID -notlike 'USBSTOR\*') { exit 1 }
+$id = $disks[0].PNPDeviceID
+for ($i=0; $i -lt 2; $i++) {
+    $id = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Parent).Data
+    if ($id -match '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}\\([0-9A-F]{16})$') {
+        $Matches[1]; exit 0
+    }
+    if ($id -notmatch '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}&MI_[0-9A-F]{2}\\') { break }
+}
+exit 1
+"""
+        ps = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32',
+                          'WindowsPowerShell', 'v1.0', 'powershell.exe')
+        try:
+            return subprocess.check_output(
+                [ps, '-NoProfile', '-NonInteractive', '-Command', script.replace('@DRIVE@', mount[0])],
+                stderr=subprocess.DEVNULL, timeout=8, creationflags=0x08000000
+            ).decode('ascii').strip().upper()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise ValueError('Cannot identify the bootloader drive. Reconnect it and retry.') from None
+    dev = os.stat(mount).st_dev
+    path = os.path.realpath('/sys/dev/block/%d:%d' % (os.major(dev), os.minor(dev)))
+    while path != '/':
+        if os.path.isfile(os.path.join(path, 'idVendor')) and os.path.isfile(os.path.join(path, 'idProduct')):
+            with open(os.path.join(path, 'serial'), encoding='ascii') as serial:
+                return serial.read(64).strip().upper()
+        path = os.path.dirname(path)
+    raise ValueError('Cannot identify the bootloader. Mount the USB drive on this computer and retry.')
+
+
+def _op_flash_query(query):
+    params = parse_qs(query, keep_blank_values=True)
+    variant = params.get('variant', ['pinned'])
+    targets = params.get('expected_serial', [])
+    if len(variant) != 1 or variant[0] not in ('latest', 'pinned'):
+        raise ValueError('unknown firmware variant')
+    if len(targets) > 1:
+        raise ValueError('Expected a single OpenPuck serial.')
+    return variant[0], _op_serial(targets[0]) if targets else None
+
+
+def _op_confirm_return(serial, tag):
+    try:
+        info = _op_inspect(serial)
+        return (info['serial'] == serial and not info['dirty'] and
+                bool(info['build']) and info['build'].removeprefix('v') == tag.removeprefix('v'))
+    except (OSError, ValueError):
+        # USB enumeration can precede WinUSB access or the first status reply.
+        return False
+
+
+def real_openpuck_flash(variant='pinned', expected_serial=None):
+    """Use the existing firmware resolver; require a full write, matching receiver and build.
 
     Bootloader write/fsync errors alone are never proof of a completed flash.
     Serialize with inspection/pairing and preserve the existing ActionResult API.
@@ -18622,7 +18786,13 @@ def real_openpuck_flash(variant='pinned'):
         if not mount:
             return done(False, 'No mounted board in DFU mode. Mount NICENANO in the file manager, then retry.')
         identity = _op_board_identity(mount)
+        device_id = _op_dfu_id(mount)
+        serial = _op_serial_from_device_id(device_id)
+        if expected_serial is not None and _op_serial(expected_serial) != serial:
+            return done(False, 'This is not the selected receiver. Mount its bootloader and try again.')
         before = {d['serial'] for d in _op_usb_inventory() if d['pid'] == 0x1304}
+        if serial in before:
+            return done(False, 'Another receiver has the same serial. Disconnect it before flashing.')
         if variant == 'latest':
             fw, tag, err = _openpuck_resolve_latest()
         else:
@@ -18630,11 +18800,13 @@ def real_openpuck_flash(variant='pinned'):
             tag = _OPENPUCK_FW_TAG
         if not fw:
             return done(False, 'Could not get verified firmware: ' + str(err))
-        if not _openpuck_fw_valid(fw, _OPENPUCK_FW_SHA256 if variant == 'pinned' else None):
-            return done(False, 'Firmware verification failed.')
         with open(fw, 'rb') as f:
             data = f.read(_OPENPUCK_FW_MAX_SIZE+1)
-        if _op_board_identity(mount) != identity:
+        # Validate the bytes actually being written, even if the cache changed.
+        if not _op_valid_image(data, _OPENPUCK_FW_SHA256 if variant == 'pinned' else None):
+            return done(False, 'Firmware verification failed.')
+        if (_openpuck_bootloader_mount() != mount or _op_board_identity(mount) != identity
+                or _op_dfu_id(mount) != device_id):
             return done(False, 'The connected board changed. Retry after checking USB.')
         written = 0
         phase = 'writing'
@@ -18657,12 +18829,11 @@ def real_openpuck_flash(variant='pinned'):
                 return done(False, 'Firmware write was not confirmed complete: '+str(e))
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            if not os.path.exists(mount):
-                after = {d['serial'] for d in _op_usb_inventory() if d['pid'] == 0x1304}
-                if len(after-before) == 1:
-                    return done(True, 'Flashed OpenPuck %s; USB reboot verified. Source: https://github.com/emerytech/openpuck/releases/tag/%s' % (tag, tag))
+            if not os.path.exists(mount) and _op_confirm_return(serial, tag):
+                return dict(done(True, 'Flashed OpenPuck %s. Receiver and build verified. Source: https://github.com/emerytech/openpuck/releases/tag/%s' % (tag, tag)),
+                            verified_serial=serial)
             time.sleep(.5)
-        return done(False, 'Write finished, but the puck USB reboot was not confirmed. Reconnect and inspect it before retrying; no success counted.')
+        return done(False, 'Write finished. Could not confirm the same receiver running OpenPuck %s. Inspect it before retrying.' % tag)
     except (OSError, ValueError) as e:
         return done(False, str(e))
     finally:
@@ -18671,14 +18842,18 @@ def real_openpuck_flash(variant='pinned'):
 
 def _op_validate_firmware(path, want_sha=None):
     try:
-        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            return _op_valid_image(f.read(_OPENPUCK_FW_MAX_SIZE+1), want_sha)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _op_valid_image(data, want_sha=None):
+    try:
+        size = len(data)
         if not _OPENPUCK_FW_MIN_SIZE <= size <= _OPENPUCK_FW_MAX_SIZE or size % 512:
             return False
         seen, addresses = set(), set()
-        with open(path, 'rb') as f:
-            data = f.read(_OPENPUCK_FW_MAX_SIZE+1)
-        if len(data) != size:
-            return False
         for off in range(0, size, 512):
             b = data[off:off+512]
             magic, magic2, flags, addr, length, num, total, family = struct.unpack_from('<8I', b)
@@ -18703,7 +18878,7 @@ def mock_openpuck_flash(variant="pinned"):
     _MOCK_OPENPUCK_FLASHED = True
     tag = "0.9.41 (newer)" if variant == "latest" else "pinned"
     return {"ok": True, "exit_code": 0,
-            "stdout": "Flashed (mock, %s). The board is rebooting as a Steam "
+            "verified_serial": "TESTPUCK", "stdout": "Flashed (mock, %s). The board is rebooting as a Steam "
                       "Controller Puck." % tag,
             "stderr": "", "duration_ms": 1500}
 
@@ -31879,15 +32054,13 @@ class Handler(BaseHTTPRequestHandler):
                     # variant is an ALLOWLISTED enum, not free input: the client
                     # picks the pinned build (default) or, opt-in, the fork's
                     # newest. Anything else is REJECTED (§3.6), never sanitised.
-                    variant = parse_qs(parsed.query).get(
-                        "variant", ["pinned"])[0]
-                    if variant not in ("pinned", "latest"):
-                        self._send(400, {"ok": False,
-                                         "error": "unknown firmware variant"},
-                                   started)
+                    try:
+                        variant, expected = _op_flash_query(parsed.query)
+                    except ValueError as exc:
+                        self._send(400, {'ok': False, 'error': str(exc)}, started)
                         return
                     result = (mock_openpuck_flash(variant) if self.mock
-                              else real_openpuck_flash(variant))
+                              else real_openpuck_flash(variant, expected))
                     self._send(200, result, started)
                     return
                 if uid == "decky":
