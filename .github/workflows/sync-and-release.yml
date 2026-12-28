@@ -154,6 +154,10 @@ jobs:
         if: steps.decide.outputs.release == 'true'
         run: python3 scripts/test-token-mirror.py
 
+      - name: Test plugin update TLS
+        if: steps.decide.outputs.release == 'true'
+        run: python3 scripts/test-update-tls.py
+
       - name: Test controller diagnostics
         if: steps.decide.outputs.release == 'true'
         run: |

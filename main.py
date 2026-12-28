@@ -33,6 +33,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import tarfile
@@ -104,6 +105,16 @@ MCowBQYDK2VwAyEA+9aBnheHC7N3J9JNfkP2PoBf89SCkBxmqlZ/2lrcwGA=
 # Tarball is ~2 MB; anything past this is wrong and gets cut off mid-stream.
 UPDATE_MAX_BYTES = 30 * 1024 * 1024
 UPDATE_TIMEOUT_S = 30
+
+# Decky's bundled Python can have OpenSSL defaults pointing at build-host
+# paths. Use the host's managed trust store for GitHub and its asset CDN.
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",  # SteamOS, Debian
+    "/etc/pki/tls/certs/ca-bundle.crt",   # Bazzite, Fedora
+    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+)
 
 # Written to JOURNAL_WRAPPER (root:root 0755) at install. Kept byte-identical to
 # install.sh's copy: a fixed-arg wrapper so the sudoers grant on THIS script
@@ -773,6 +784,15 @@ def _plugin_version() -> str:
         return "0"
 
 
+def _update_ssl_context():
+    for path in _SYSTEM_CA_BUNDLES:
+        try:
+            return ssl.create_default_context(cafile=path)
+        except OSError:  # Includes ssl.SSLError for malformed bundles.
+            continue
+    return ssl.create_default_context()
+
+
 def _http_get(url, out_path=None):
     """GET url with a UA (GitHub API requires one) and a hard timeout.
     With out_path: stream to that file, enforcing UPDATE_MAX_BYTES, return the
@@ -781,7 +801,8 @@ def _http_get(url, out_path=None):
         "User-Agent": "couchside-decky-selfupdate",
         "Accept": "application/octet-stream" if out_path else "application/vnd.github+json",
     })
-    with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT_S) as r:
+    with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT_S,
+                                context=_update_ssl_context()) as r:
         if out_path is None:
             return json.loads(r.read(UPDATE_MAX_BYTES).decode())
         total = 0
