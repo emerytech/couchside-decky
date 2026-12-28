@@ -12,7 +12,7 @@ import {
 } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
 import { useEffect, useState } from "react";
-import { FaCouch, FaDownload, FaRotate, FaKey, FaTrash } from "react-icons/fa6";
+import { FaCouch, FaGamepad, FaDownload, FaRotate, FaKey, FaTrash } from "react-icons/fa6";
 import { QRCodeSVG } from "qrcode.react";
 
 // ---- backend bridges (names match main.py's Plugin methods) --------------
@@ -25,6 +25,7 @@ type UpdateResult = { ok: boolean; updated?: boolean; version?: string; error?: 
 const bInstall = callable<[], Result>("install");
 const bStatus = callable<[], Status>("status");
 const bPairing = callable<[], Pairing>("get_pairing");
+const bController = callable<[], Result>("open_virtual_controller");
 const bRestart = callable<[], Result>("restart_agent");
 const bRegen = callable<[], Result & { token?: string }>("regenerate_token");
 const bUninstall = callable<[boolean], Result>("uninstall");
@@ -118,7 +119,7 @@ function Content() {
           <ButtonItem
             layout="below"
             disabled={busy !== null}
-            onClick={() => withBusy("install", bInstall, "Service installed. Scan the QR to pair.")}
+            onClick={() => withBusy("install", bInstall, "Service installed. Open Virtual Controller or pair your phone.")}
           >
             {busy === "install" ? "Installing…" : "Install Couchside service"}
           </ButtonItem>
@@ -133,6 +134,14 @@ function Content() {
       </PanelSection>
     );
   }
+
+  // The agent checks capability again at launch. The version here lets older
+  // installs offer the next step before the user spends a click.
+  const [major, minor, patch] = String(status.agent_version ?? "unknown").split(".").map(Number);
+  const outdated = major < 2 || (major === 2 && (minor < 9 || (minor === 9 && patch < 146)));
+  const controllerHelp = !status.running ? "Restart the Couchside service first." :
+    outdated ? "Update the plugin, then choose Re-install / update for service 2.9.146 or newer." :
+    "On a supported handheld, add the Steam shortcut. Select a PC, compare codes and enter the TV PIN. No phone needed.";
 
   // ---- installed: status + QR + actions ---------------------------------
   return (
@@ -162,6 +171,21 @@ function Content() {
         )}
         <PanelSectionRow>
           <Field label="Port" focusable={false}>{status.port}</Field>
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Virtual Controller · Beta">
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            description={controllerHelp}
+            disabled={busy !== null || !status.running || outdated}
+            onClick={() => withBusy("controller", bController,
+              "Confirm Add to Steam if prompted, then open Virtual Controller in Library → Non-Steam.")}
+          >
+            <FaGamepad style={{ marginRight: 8 }} />
+            {busy === "controller" ? "Preparing…" : "Install & open"}
+          </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
 

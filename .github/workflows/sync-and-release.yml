@@ -63,6 +63,9 @@ jobs:
             https://raw.githubusercontent.com/emerytech/couchside/main/agent/couchsided.py \
             -o defaults/couchsided.py
           python3 -m py_compile defaults/couchsided.py   # never ship a broken bundle
+          # A cached pre-controller agent would leave the Quick Access action unusable.
+          python3 -IB defaults/couchsided.py --help > "$RUNNER_TEMP/couchside-help.txt"
+          grep -Fq -- '--handheld-launcher {check,install,open}' "$RUNNER_TEMP/couchside-help.txt"
           # The systemd unit is install.sh's template, synced verbatim. This
           # plugin used to keep its own copy, and when install.sh moved
           # config.json to a user-owned path the copy never learned about it —
@@ -153,7 +156,9 @@ jobs:
 
       - name: Test controller diagnostics
         if: steps.decide.outputs.release == 'true'
-        run: python3 scripts/test-controller-health.py
+        run: |
+          python3 scripts/test-controller-health.py
+          python3 scripts/test-virtual-controller.py
 
       - name: Test beta themes backend
         if: steps.decide.outputs.release == 'true'
@@ -170,6 +175,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "agent_ver=$agent_ver" >> "$GITHUB_OUTPUT"
           pnpm exec tsc --noEmit
+          node scripts/test-virtual-controller.cjs
           node scripts/test-console-navigation.cjs
           node scripts/test-steam-themes-renderer.cjs
           node scripts/test-theme-hub.cjs
@@ -179,6 +185,8 @@ jobs:
           rm -rf pkg && mkdir -p pkg/Couchside
           cp -r LICENSE README.md plugin.json package.json main.py dist defaults pkg/Couchside/
           rm -f pkg/Couchside/dist/index.js.map
+          # Package the verified Python sources only, never runner-specific caches.
+          rm -rf pkg/Couchside/defaults/__pycache__
           # Store root ownership in the archive. Without this, tar records the CI
           # runner's UID/GID (1001) and `sudo tar -x` on-box preserves it, leaving
           # the plugin owned by a phantom user — Decky Loader then skips it at scan

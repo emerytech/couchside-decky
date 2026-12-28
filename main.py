@@ -13,6 +13,7 @@ hack and the terminal QR (the plugin panel shows the QR itself).
 Frontend-callable methods:
     install()            -> {ok, error?}          full install / upgrade (idempotent)
     status()             -> {installed, running, port, agent_version?}
+    open_virtual_controller() -> {ok, error?} install and open the handheld Steam shortcut
     get_pairing()        -> {ok, host, port, token, pair_url}
     restart_agent()      -> {ok, error?}
     regenerate_token()   -> {ok, token, error?}
@@ -334,6 +335,50 @@ def _chown(path, uid, gid, recursive=False):
                              follow_symlinks=False)
                 except FileNotFoundError:
                     pass
+
+
+def _open_virtual_controller():
+    """Only the installed agent handles signed downloads and the Steam shortcut.
+
+    The plugin runs as root and the user can change the file in their home.
+    Drop all Decky privileges before even checking the agent. Neither the
+    command, target user nor any path comes from the renderer.
+    """
+    try:
+        user = _target_user()
+        pw = pwd.getpwnam(user)
+        if (not _MIN_HUMAN_UID <= pw.pw_uid < _MAX_HUMAN_UID or pw.pw_gid <= 0
+                or pw.pw_name != user or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", user)
+                or pw.pw_dir not in ("/home/" + user, "/var/home/" + user)):
+            return {"ok": False, "error": "Sign in to the handheld’s gaming account first."}
+        owner = _service_user()
+        if not owner:
+            return {"ok": False, "error": "Install the Couchside service first."}
+        if owner != user:
+            return {"ok": False, "error": "Sign in to the account that runs Couchside."}
+        runtime = "/run/user/%d" % pw.pw_uid
+        env = dict(HOME=pw.pw_dir, USER=user, LOGNAME=user, PATH="/usr/bin:/bin",
+                   XDG_RUNTIME_DIR=runtime, DBUS_SESSION_BUS_ADDRESS="unix:path=" + runtime + "/bus")
+        agent = os.path.join(pw.pw_dir, ".local", "opt", "couchside", "couchsided.py")
+        # No inherited loader libraries, shell, root groups, or forwarding
+        # arbitrary subprocess output into the Quick Access panel or journal.
+        for action, limit in (("check", 8), ("open", 115)):
+            result = subprocess.run(
+                ["/usr/bin/python3", "-IB", agent, "--handheld-launcher", action],
+                user=pw.pw_uid, group=pw.pw_gid, extra_groups=[], umask=0o077, cwd="/",
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=limit)
+            if result.returncode == 2:
+                return {"ok": False, "error": "Update the plugin and use Re-install / update for Couchside 2.9.146 or later."}
+            if result.returncode and action == "check":
+                return {"ok": False, "error": "Use a supported SteamOS or Bazzite handheld in sender mode."}
+            if result.returncode:
+                return {"ok": False, "error": "Check Steam sign-in, internet access and handheld support, then retry."}
+        return {"ok": True}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Setup timed out. Check Library → Non-Steam before retrying."}
+    except (KeyError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        return {"ok": False, "error": "Check the signed-in account and Couchside installation."}
 
 
 def _controller_health(port, running):
@@ -1257,6 +1302,14 @@ class Plugin:
             except (OSError, ValueError):
                 return {"ok": False, "error": "Couchside service unavailable. Your saved theme is unchanged."}
         return await asyncio.to_thread(save)
+
+    async def open_virtual_controller(self):
+        # A panel remount or second tap must not issue another Steam add request.
+        job = getattr(self, "_controller_setup", None)
+        if job is not None and not job.done():
+            return {"ok": False, "error": "Virtual Controller setup is already running."}
+        self._controller_setup = asyncio.create_task(asyncio.to_thread(_open_virtual_controller))
+        return await asyncio.shield(self._controller_setup)
 
     async def get_theme_game_stats(self, appid):
         # Fixed loopback route. Tokens and Steam API keys never reach the renderer.
