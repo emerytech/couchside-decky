@@ -30,4 +30,5 @@ jobs:
           python3 scripts/test-controller-health.py
           python3 scripts/test-virtual-controller.py
           python3 scripts/test-update-tls.py
+          python3 scripts/test-restart-grant.py
       - run: pnpm build
