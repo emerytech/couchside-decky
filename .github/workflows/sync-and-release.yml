@@ -153,7 +153,9 @@ jobs:
 
       - name: Test controller diagnostics
         if: steps.decide.outputs.release == 'true'
-        run: python3 scripts/test-controller-health.py
+        run: |
+          python3 scripts/test-controller-health.py
+          python3 scripts/test-virtual-controller.py
 
       - name: Test beta themes backend
         if: steps.decide.outputs.release == 'true'
@@ -170,6 +172,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "agent_ver=$agent_ver" >> "$GITHUB_OUTPUT"
           pnpm exec tsc --noEmit
+          node scripts/test-virtual-controller.cjs
           node scripts/test-console-navigation.cjs
           node scripts/test-steam-themes-renderer.cjs
           node scripts/test-theme-hub.cjs

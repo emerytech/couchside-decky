@@ -26,6 +26,12 @@ The plugin backend runs as root (`"flags": ["root"]` in `plugin.json`) so it can
 place the systemd unit and sudoers rule. The service itself runs as your desktop
 user (`deck` / `bazzite`).
 
+## Virtual Controller (Beta)
+
+Install or update Couchside on both devices. Use agent 2.9.146 or newer on the receiving SteamOS or Bazzite PC and the handheld. On the handheld, open **Quick Access → Decky → Couchside → Virtual Controller → Install & open**. The agent verifies the signed add-on and adds a Steam shortcut as your gaming account. First setup needs internet access. Confirm **Add to Steam** if prompted.
+
+Choose your PC in **Find a PC**. Only enter the six-digit TV PIN if the check codes on both screens match. Tap **Connect** to start sending controls. Tap **Disconnect** before switching PCs. Future sessions can start from **Library → Non-Steam → Couchside Virtual Controller**. Phone pairing is optional.
+
 ## Status
 
 Released and in active use. The plugin ships signed releases (`SHA256SUMS.sig`,
