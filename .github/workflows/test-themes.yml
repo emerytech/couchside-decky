@@ -29,4 +29,5 @@ jobs:
           python3 scripts/test-steam-themes.py
           python3 scripts/test-controller-health.py
           python3 scripts/test-virtual-controller.py
+          python3 scripts/test-update-tls.py
       - run: pnpm build
