@@ -498,6 +498,147 @@ def _execstart_has_config(unit_text: str) -> bool:
     return False
 
 
+# ---- scoped service restart grants ----------------------------------------
+# Keep the exact argv in sync with install.sh's detached update path. A
+# blocking restart kills the updater in the service's own control group.
+_RESTART_AGENT = "/usr/bin/systemctl restart --no-block couchside.service"
+_RESTART_LOADER = "/usr/bin/systemctl restart plugin_loader"
+_DECKY_HEADER = "# couchside: passwordless sudo for EXACTLY the service's privileged commands."
+
+
+def _sudoers_opted_out():
+    # Decky-only and older installs have no manifest. The user-owned manifest
+    # can veto a repair, but can never supply a username, grant or path.
+    try:
+        fd = os.open(os.path.join(STATE_DIR, "install-manifest"),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as manifest:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return True
+        data = manifest.read(4097)
+    return (len(data) > 4096 or b"token_canonical" not in data.splitlines()
+            or b"sudoers_grant" not in data.splitlines())
+
+
+def _policy_file(path):
+    """Snapshot only ordinary root-owned files in protected system directories."""
+    parent = os.lstat(os.path.dirname(path))
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
+        raise PermissionError(f"untrusted parent of {path}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != 0
+            or st.st_gid != 0 or st.st_mode & 0o022
+            or (path != UNIT_DST and stat.S_IMODE(st.st_mode) != 0o440)):
+        raise PermissionError(f"untrusted Couchside policy file: {path}")
+    return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size
+
+
+def _managed_grants(contents, user, prefix):
+    # Recognize the historical Decky and install.sh templates. Never append
+    # over a custom policy, an explicit denial, or another account's file.
+    lines = contents.split("\n")
+    if lines[0] not in (_DECKY_HEADER, _DECKY_HEADER.replace("service's", "agent's"),
+                         f"# couchside: allow the Couchside agent (running as {user}, no TTY) to run"):
+        raise ValueError("unrecognized Couchside sudoers header")
+    grants = {line for line in lines if line and line != "#" and not line.startswith("# ")}
+    allowed = {prefix + cmd for cmd in (
+        "/usr/bin/systemctl reboot", "/usr/bin/systemctl poweroff",
+        "/usr/bin/systemctl suspend", "/usr/bin/systemctl restart sddm",
+        "/usr/bin/systemctl restart plasmalogin", JOURNAL_WRAPPER,
+        "/usr/bin/tee /etc/sddm.conf.d/zz-couchside-session.conf",
+        "/usr/bin/tee /etc/sddm.conf.d/zzz-couchside-session.conf",
+        "/usr/bin/tee /etc/plasmalogin.conf.d/zzz-couchside-session.conf",
+        _RESTART_AGENT, _RESTART_LOADER)}
+    if (prefix + "/usr/bin/systemctl reboot" not in grants or
+            prefix + "/usr/bin/systemctl poweroff" not in grants or not grants <= allowed):
+        raise ValueError("unrecognized Couchside sudoers rules")
+    return grants
+
+
+def _reconcile_sudoers(install_user=None):
+    """Create grants on explicit first install, otherwise only repair existing ones.
+
+    Return True only when the agent must refresh its cached Restart Decky action.
+    The agent's own restart grant takes effect immediately on the next update.
+    """
+    if _sudoers_opted_out():
+        return False
+    paths = (UNIT_DST, SUDOERS_FILE, SUDOERS_FILE_LEGACY)
+    before = tuple(_policy_file(path) for path in paths)
+    unit, current, legacy = before
+    if unit:
+        if not current and not legacy:
+            return False  # never recreate removed grants on reload or re-install
+        user = _service_user()
+        # A systemd drop-in can override the on-disk template.
+        effective = _run(["systemctl", "show", "-p", "User", "--value", "couchside.service"],
+                         check=True).stdout.strip()
+        if not user or effective != user or (install_user and install_user != user):
+            raise ValueError("cannot verify Couchside service account")
+    elif not install_user or current or legacy:
+        return False
+    else:
+        user = install_user
+    # Reject sudoers syntax, including ALL and all-uppercase alias names.
+    if (not _is_human_account(user) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", user)
+            or re.fullmatch(r"[A-Z][A-Z0-9_]*", user)):
+        raise ValueError("invalid Couchside sudoers account")
+    prefix = f"{user} ALL=(root) NOPASSWD: "
+    loader, agent = prefix + _RESTART_LOADER, prefix + _RESTART_AGENT
+
+    refresh_loader = False
+    if unit:
+        def read(path):
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read(65537)
+            if len(text) > 65536:
+                raise ValueError("oversized Couchside sudoers file")
+            return text, _managed_grants(text, user, prefix)
+
+        text, grants = read(SUDOERS_FILE if current else SUDOERS_FILE_LEGACY)
+        if current and legacy and not read(SUDOERS_FILE_LEGACY)[1] <= grants:
+            raise ValueError("conflicting Couchside sudoers files")
+        missing = [line for line in (loader, agent) if line not in grants]
+        if not missing and not legacy:
+            return False
+        refresh_loader = loader in missing or not current
+        if missing:
+            text += ("" if text.endswith("\n") else "\n") + "\n".join(missing) + "\n"
+    else:
+        # Grant the fixed journal wrapper, never journalctl itself.
+        text = "\n".join((_DECKY_HEADER, prefix + "/usr/bin/systemctl restart sddm",
+                          prefix + "/usr/bin/systemctl reboot", prefix + "/usr/bin/systemctl poweroff",
+                          prefix + "/usr/bin/systemctl suspend", loader, agent, prefix + JOURNAL_WRAPPER, ""))
+
+    # A dotted staging name is ignored by sudoers.d until validation succeeds.
+    fd, tmp = tempfile.mkstemp(prefix=".couchside-", dir=os.path.dirname(SUDOERS_FILE))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o440)
+            os.fsync(fd)
+        staged = _policy_file(tmp)
+        _run(["visudo", "-cf", tmp], check=True)
+        if (not staged or _policy_file(tmp) != staged or _sudoers_opted_out()
+                or before != tuple(_policy_file(path) for path in paths)):
+            raise RuntimeError("Couchside policy changed during validation")
+        os.replace(tmp, SUDOERS_FILE)
+        if legacy:
+            os.remove(SUDOERS_FILE_LEGACY)
+        log.info("couchside: installed verified restart grants")
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+    return refresh_loader
+
+
 # ---- root file I/O inside the USER-owned state dir -------------------------
 # THIS BACKEND RUNS AS ROOT, and STATE_DIR is owned by the desktop user -- the
 # same account every game, browser and the LAN-exposed agent run as. So root
@@ -941,9 +1082,9 @@ class Plugin:
              it to us; enable + start it here so the handoff needs no user action.
 
         Only touches an ALREADY-installed unit (UNIT_DST present): a first-time
-        install still goes through the explicit Install button / _do_install so
-        the heavy one-time setup (sudoers, udev, firewall) never runs on a plain
-        load. Same no-downgrade rule as _do_install — never replace a strictly
+        install still goes through the explicit Install button / _do_install.
+        Reconcile existing restart grants, but never create grants on a box
+        without a managed policy. Same no-downgrade rule — never replace a strictly
         newer installed service with an older vendored one.
         """
         if not os.path.exists(UNIT_DST):
@@ -1005,51 +1146,11 @@ class Plugin:
                     changed = True
         except Exception:
             log.exception("couchside: on-load config-path repair skipped")
-        # (1b2) migrate the sudoers file to the zz- name. sudoers.d is lexical
-        # and last-match-wins: a "wheel" file ("(ALL) ALL", password) sorting
-        # after plain "couchside" shadowed EVERY grant on a real box while
-        # `sudo -l` displayed them all. This plugin runs as root, so Decky
-        # boxes heal on plugin update with no password. Never merge into an
-        # existing zz- file here — if both exist, install.sh already wrote the
-        # canonical zz- copy and the legacy file is just retired.
+        # (1c) upgrade only an existing managed policy, even if the plugin
+        # bundle and installed agent already have the same version.
         try:
-            if os.path.exists(SUDOERS_FILE_LEGACY):
-                if os.path.exists(SUDOERS_FILE):
-                    os.remove(SUDOERS_FILE_LEGACY)
-                    log.info("couchside: removed shadowed legacy sudoers file")
-                else:
-                    os.replace(SUDOERS_FILE_LEGACY, SUDOERS_FILE)
-                    log.info("couchside: sudoers migrated to zz-couchside "
-                             "(ordering fix)")
+            if _reconcile_sudoers():
                 changed = True
-        except Exception:
-            log.exception("couchside: sudoers zz-migration skipped")
-        # (1c) ensure the "Restart Decky" sudoers grant exists. Older installs
-        # (either installer) predate it, and the recovery action only appears
-        # when the grant is present — so a plugin update alone must add it.
-        # Append-only with a contains-guard, and the RESULT is visudo-validated
-        # before replacing the file: on a dual-install box this file may be
-        # install.sh's, which must keep working verbatim.
-        try:
-            grant = ("%s ALL=(root) NOPASSWD: "
-                     "/usr/bin/systemctl restart plugin_loader\n" % pw.pw_name)
-            if os.path.exists(SUDOERS_FILE):
-                with open(SUDOERS_FILE) as f:
-                    cur = f.read()
-                if "systemctl restart plugin_loader" not in cur:
-                    tmp = SUDOERS_FILE + ".couchside-tmp"
-                    with open(tmp, "w") as f:
-                        f.write(cur.rstrip("\n") + "\n" + grant)
-                    if _run(["visudo", "-cf", tmp]).returncode == 0:
-                        os.chmod(tmp, 0o440)
-                        os.chown(tmp, 0, 0)
-                        os.replace(tmp, SUDOERS_FILE)
-                        log.info("couchside: added Restart Decky sudoers grant")
-                        changed = True
-                    else:
-                        os.remove(tmp)
-                        log.error("couchside: grant append failed visudo check;"
-                                  " leaving sudoers untouched")
         except Exception:
             log.exception("couchside: on-load sudoers grant repair skipped")
         # (2) arm the unit: enable if install.sh left it dormant, (re)start if we
@@ -1180,32 +1281,8 @@ class Plugin:
         os.chmod(JOURNAL_WRAPPER, 0o755)
         os.chown(JOURNAL_WRAPPER, 0, 0)
 
-        # (f) sudoers rule, validated with visudo before install
-        sudoers = (
-            f"# couchside: passwordless sudo for EXACTLY the service's privileged commands.\n"
-            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl restart sddm\n"
-            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl reboot\n"
-            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
-            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl suspend\n"
-            # Restart Decky Loader itself: plugin_loader.service dies (cleanly,
-            # so systemd never revives it) whenever Steam's CEF restarts, and
-            # the Decky panel silently vanishes until reboot. This fixed-arg
-            # grant powers the app's "Restart Decky" recovery action — and on a
-            # Decky box the service that runs THIS plugin is exactly the one
-            # being made recoverable.
-            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl restart plugin_loader\n"
-            # Grant the wrapper, never journalctl itself — the only way to block
-            # --file/--directory injection a wildcard journalctl rule would allow.
-            f"{user} ALL=(root) NOPASSWD: {JOURNAL_WRAPPER}\n"
-        )
-        tmp_sudoers = os.path.join(pdir, ".couchside-sudoers.tmp")
-        with open(tmp_sudoers, "w") as f:
-            f.write(sudoers)
-        _run(["visudo", "-cf", tmp_sudoers], check=True)
-        shutil.copyfile(tmp_sudoers, SUDOERS_FILE)
-        os.chmod(SUDOERS_FILE, 0o440)
-        os.chown(SUDOERS_FILE, 0, 0)
-        os.remove(tmp_sudoers)
+        # (f) use the same validated policy as the upgrade path.
+        _reconcile_sudoers(install_user=user)
 
         # (f2) /dev/uinput access for the virtual gamepad
         os.makedirs("/etc/udev/rules.d", exist_ok=True)
