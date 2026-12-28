@@ -63,6 +63,9 @@ jobs:
             https://raw.githubusercontent.com/emerytech/couchside/main/agent/couchsided.py \
             -o defaults/couchsided.py
           python3 -m py_compile defaults/couchsided.py   # never ship a broken bundle
+          # A cached pre-controller agent would leave the Quick Access action unusable.
+          python3 -IB defaults/couchsided.py --help > "$RUNNER_TEMP/couchside-help.txt"
+          grep -Fq -- '--handheld-launcher {check,install,open}' "$RUNNER_TEMP/couchside-help.txt"
           # The systemd unit is install.sh's template, synced verbatim. This
           # plugin used to keep its own copy, and when install.sh moved
           # config.json to a user-owned path the copy never learned about it —
@@ -182,6 +185,8 @@ jobs:
           rm -rf pkg && mkdir -p pkg/Couchside
           cp -r LICENSE README.md plugin.json package.json main.py dist defaults pkg/Couchside/
           rm -f pkg/Couchside/dist/index.js.map
+          # Package the verified Python sources only, never runner-specific caches.
+          rm -rf pkg/Couchside/defaults/__pycache__
           # Store root ownership in the archive. Without this, tar records the CI
           # runner's UID/GID (1001) and `sudo tar -x` on-box preserves it, leaving
           # the plugin owned by a phantom user — Decky Loader then skips it at scan
