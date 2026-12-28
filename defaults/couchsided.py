@@ -53,7 +53,7 @@ except ImportError:  # pragma: no cover
     fcntl = None
 
 APP_NAME = "couchside-agent"
-VERSION = "2.9.148"
+VERSION = "2.9.149"
 UID = os.getuid()
 XDG_RUNTIME_DIR = "/run/user/%d" % UID
 
@@ -1793,7 +1793,7 @@ def _mount_fs_key(path):
     Degrades closed: None on any read failure, and the caller then falls back to
     st_dev rather than merging rows it cannot prove are the same.
 
-    VERIFIED on hardware, both distros, both directions. Bazzite (10.1.1.60):
+    VERIFIED on hardware, both distros, both directions. Bazzite:
     /home and /var both key 0:34 and collapse to one row; composefs / (0:38) and
     ext4 /boot (259:2) stay separate. SteamOS, on a Legion Go S (83N6) and a Deck
     OLED: /home (259:8) and /var (259:7) are separate ext4 PARTITIONS, so all
@@ -9232,8 +9232,8 @@ GAMESCOPE_SESSION_FILE = "gamescope-session.desktop"
 #                               reported 2026-09-26; its boot mode is steamosctl's.)
 #   gamescope-session-ogui-steam.desktop
 #   gamescope-session-steam.desktop
-#                               Bazzite 44 (bazzite-deck 44.20260921.0, living-room
-#                               box 10.1.1.60, 2026-09-26): wayland-sessions holds
+#                               Bazzite 44 (bazzite-deck 44.20260921.0,
+#                               2026-09-26): wayland-sessions holds
 #                               exactly these two + plasma.desktop. There is NO
 #                               gamescope-session.desktop any more, and the image's
 #                               own autologin (/usr/lib/sddm/sddm.conf.d/holo.conf
@@ -9334,8 +9334,8 @@ _DISARMED_DROPIN_BODY = (
 # has been downloaded and will be finalized — and booted — at the end of this
 # shutdown. A module constant so tests can point it at a temp file.
 #
-# WHY ARMING MUST CHECK IT (measured on the Bazzite living-room box, 10.1.1.60,
-# 2026-09-26). The drop-in's Session= is resolved against the RUNNING image's
+# WHY ARMING MUST CHECK IT (measured on Bazzite, 2026-09-26).
+# The drop-in's Session= is resolved against the RUNNING image's
 # session files. On the reboot that applied the staged Bazzite 43 -> 44 update,
 # the ExecStop arm logged "[session] arm: game -> gamescope-session.desktop (ok)"
 # two seconds after `systemctl reboot` — a name 43 had and 44 does not ship.
@@ -12275,6 +12275,276 @@ def _vc_model(dmi="/sys/class/dmi/id"):
     if vendor == "VALVE":
         return {"JUPITER": "Steam Deck LCD", "GALILEO": "Steam Deck OLED"}.get(field("product_name"))
     return None
+
+
+# SteamOS can recycle a physical hidraw number for the Legion's *virtual*
+# Deck after suspend. InputPlumber's old hide rule still sets it to mode 000.
+# This must work even without the optional Virtual Controller package.
+_GO2_DEFAULT = {"deck-uhid", "keyboard", "mouse"}
+_GO2_TEMP = {"hori-steam", "keyboard", "mouse"}
+_GO2_INTERFACE = "org.shadowblip.Input.CompositeDevice"
+_GO2_ERRORS = (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, KeyError,
+               TypeError, IndexError)
+
+
+def _go2_supported():
+    return (UID != 0 and hasattr(time, "CLOCK_BOOTTIME") and _vc_model() == "Legion Go 2"
+            and _vc_os() == "steamos")
+
+
+def _go2_hid(node):
+    if not re.fullmatch(r"/dev/hidraw[0-9]+", node):
+        return None
+    path = "/sys/class/hidraw/%s/device" % os.path.basename(node)
+    with open(path + "/uevent", encoding="utf-8") as f:
+        fields = dict(line.rstrip().split("=", 1) for line in f if "=" in line)
+    return os.path.realpath(path), fields.get("HID_ID", "").upper(), fields.get("HID_NAME")
+
+
+def _go2_output():
+    matches = []
+    for node in glob.glob("/dev/hidraw[0-9]*"):
+        path, ident, name = _go2_hid(node)
+        if (path.startswith("/sys/devices/virtual/misc/uhid/")
+                and ident == "0003:000028DE:000012FB" and name == "Legion Go 2 Controller"):
+            matches.append((node, path))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _go2_blocked():
+    output = _go2_output()
+    if not output:
+        return None
+    node, _ = output
+    mode = os.lstat(node).st_mode
+    if not stat.S_ISCHR(mode) or stat.S_IMODE(mode) != 0 or os.access(node, os.R_OK):
+        return None
+    name = os.path.basename(node)
+    with open("/run/udev/rules.d/96-inputplumber-hide-%s-late.rules" % name) as f:
+        rules = f.read(8192)
+    if ('KERNEL=="%s"' % name in rules and 'MODE="000"' in rules
+            and "Managed by InputPlumber" in rules):
+        return output
+
+
+def _go2_probe(*args):
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=2)
+    if result.returncode == 1 and not result.stderr and not result.stdout:
+        return set()  # no matching process
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError("unable to check controller users")
+    return set(result.stdout.split())
+
+
+def _go2_idle(node):
+    # Include older Virtual Controller packages which predate the shared lock.
+    return (bool(_go2_probe("/usr/bin/pgrep", "-u", str(UID), "-x", "steam"))
+            and not _go2_probe("/usr/bin/pgrep", "-u", str(UID), "-f", r"/legion\.py --guard")
+            and not _go2_probe("/usr/bin/fuser", node))
+
+
+def _go2_bus(*args):
+    result = subprocess.run(
+        ["/usr/bin/busctl", "--system", "--allow-interactive-authorization=no",
+         "--json=short", "--timeout=1s", *args],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+    if result.returncode:
+        raise RuntimeError("InputPlumber unavailable")
+    return result.stdout
+
+
+def _go2_snapshot(owner, obj, blocked_node=None):
+    def props(path, interface, *keys):
+        lines = _go2_bus("get-property", owner, path, interface, *keys)
+        return [json.loads(line)["data"] for line in lines.splitlines()]
+
+    name, mode, sources, targets = props(obj, _GO2_INTERFACE, "Name", "InterceptMode",
+                                         "SourceDevicePaths", "TargetDevices")
+    if name != "Lenovo Legion Go 2" or mode != 0 or blocked_node in sources:
+        raise RuntimeError("controller in use")
+    physical = []
+    for source in sources:
+        hid = _go2_hid(source)
+        if (hid and hid[0].startswith("/sys/devices/") and "/virtual/" not in hid[0]
+                and re.fullmatch(r"0003:000017EF:000061E[BCD]", hid[1])):
+            physical.append((source, hid[0]))
+    if not physical or len(targets) > 4:
+        raise RuntimeError("unexpected controller profile")
+    types = [props(path, "org.shadowblip.Input.Target", "DeviceType")[0] for path in targets]
+    if len(set(types)) != len(types):
+        raise RuntimeError("ambiguous controller targets")
+    return sorted(physical), types
+
+
+def _go2_profile(blocked):
+    # Pin to this exact daemon and physical device across all calls, including
+    # rollback. Never write to another device that inherited the object path.
+    owner, = json.loads(_go2_bus("call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                 "org.freedesktop.DBus", "GetNameOwner", "s",
+                                 "org.shadowblip.InputPlumber"))["data"]
+    obj, = [p for p in _go2_bus("tree", "--list", owner).splitlines()
+            if re.fullmatch(r"/org/shadowblip/InputPlumber/CompositeDevice[0-9]+", p)]
+    physical, saved = _go2_snapshot(owner, obj, blocked[0])
+    if set(saved) != _GO2_DEFAULT:
+        return None
+    supported = json.loads(_go2_bus("get-property", owner, "/org/shadowblip/InputPlumber/Manager",
+                                   "org.shadowblip.InputManager", "SupportedTargetDeviceIds"))["data"]
+    if not (_GO2_TEMP | _GO2_DEFAULT) <= set(supported):
+        return None
+    return owner, obj, physical, saved
+
+
+def _go2_wait_slot(blocked, *, reserved):
+    # The target list can update before the kernel frees the UHID minor.
+    # Never assume a successful D-Bus call means the slot has changed.
+    node, old_path = blocked
+    for _ in range(25):
+        time.sleep(0.08)
+        if not os.path.exists(node):
+            if not reserved:
+                return
+            continue
+        if reserved:
+            try:
+                path, ident, name = _go2_hid(node)
+            except OSError:
+                continue
+            if (path != old_path and path.startswith("/sys/devices/virtual/misc/uhid/")
+                    and ident == "0003:00000F0D:000001AB" and name == "HORI CO.,LTD. HORIPAD STEAM"):
+                return
+    raise RuntimeError("controller slot did not change")
+
+
+def _go2_identity(blocked, profile):
+    # Only the default target set is eligible. Its D-Bus order can vary.
+    # Compare the node, kernel path, bus owner, composite and physical sources
+    # across the process boundary without using any caller-supplied device path.
+    return hashlib.sha256(json.dumps([blocked, profile[:3]]).encode()).hexdigest()
+
+
+def _go2_reseat(blocked, expected):
+    profile = _go2_profile(blocked)
+    if not profile or _go2_identity(blocked, profile) != expected:
+        return False
+    owner, obj, physical, saved = profile
+    base = [t for t in saved if t != "deck-uhid"]
+    temporary = ["hori-steam" if t == "deck-uhid" else t for t in saved]
+    combined = temporary + ["deck-uhid"]
+
+    def current():
+        devices, targets = _go2_snapshot(owner, obj, blocked[0])
+        if devices != physical:
+            raise RuntimeError("physical controller changed")
+        return set(targets)
+
+    def change(targets):
+        _go2_bus("call", owner, obj, _GO2_INTERFACE, "SetTargetDevices", "as",
+                 str(len(targets)), *targets)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                if current() == set(targets):
+                    return
+            except _GO2_ERRORS:
+                pass  # D-Bus target objects are replaced asynchronously
+            time.sleep(0.08)
+        raise RuntimeError("target change timed out")
+
+    if current() != _GO2_DEFAULT or not _go2_idle(blocked[0]) or _go2_blocked() != blocked:
+        return False
+    print("Legion resume: blocked Steam controller on %s, reconnecting" % blocked[0], flush=True)
+    try:
+        # A direct swap can allocate HORI before the old Deck is gone,
+        # leaving the broken slot free for Deck to reuse. Detach it first.
+        change(base)
+        _go2_wait_slot(blocked, reserved=False)
+        if current() != set(base):
+            raise RuntimeError("profile changed")
+        change(temporary)
+        _go2_wait_slot(blocked, reserved=True)
+        if current() != _GO2_TEMP:
+            raise RuntimeError("profile changed")
+        change(combined)
+    finally:
+        # SetTargetDevices queues work even if busctl times out. Allow it
+        # to settle before deciding whether the saved profile is intact.
+        time.sleep(0.65)
+        for attempt in range(3):
+            try:
+                active = current()
+                if active == _GO2_DEFAULT:
+                    break
+                # If UHID creation failed, only keyboard and mouse remain.
+                if active not in (_GO2_TEMP, set(combined), set(base)):
+                    raise RuntimeError("profile changed")
+                change(saved)
+                break
+            except _GO2_ERRORS:
+                if attempt == 2:
+                    print("Legion resume: could not confirm original controller profile", flush=True)
+                    raise
+                time.sleep(0.2)
+    return True
+
+
+def _go2_recover(expected):
+    # Same nonblocking lock as the handheld's capture guard. No permission,
+    # service, Steam profile, or persistent InputPlumber changes.
+    fd = os.open(XDG_RUNTIME_DIR + "/couchside-go2-target.lock",
+                 os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_RDWR, 0o600)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != UID or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked = _go2_blocked()
+        if not blocked or not _go2_reseat(blocked, expected):
+            return
+    finally:
+        os.close(fd)
+    for _ in range(10):
+        time.sleep(0.4)
+        output = _go2_output()
+        if output and output[0] != blocked[0] and os.access(output[0], os.R_OK | os.W_OK):
+            steam = _go2_probe("/usr/bin/pgrep", "-u", str(UID), "-x", "steam")
+            if steam & _go2_probe("/usr/bin/fuser", output[0]):
+                print("Legion resume: Steam reopened %s" % output[0], flush=True)
+                return
+    print("Legion resume: restored profile, Steam reopen unconfirmed", flush=True)
+
+
+def _go2_resume_watch():
+    # The physical USB controller can take ~17s to return. Require the same
+    # blocked device and physical controller twice, with one attempt per wake.
+    last = previous = None
+    remaining = 0
+    while True:
+        offset = _saber_sleep_offset()
+        if offset is not None:
+            if last is not None and offset - last > 0.5:
+                remaining, previous = 18, None
+                print("Legion resume: checking controller after sleep", flush=True)
+            elif remaining:
+                remaining -= 1
+                try:
+                    blocked = _go2_blocked()
+                    profile = _go2_profile(blocked) if blocked else None
+                except _GO2_ERRORS:
+                    profile = None  # hotplug in progress
+                candidate = _go2_identity(blocked, profile) if profile else None
+                if candidate and previous == candidate:
+                    remaining = 0
+                    # Let a short-lived child finish rollback during service shutdown.
+                    try:
+                        subprocess.run([sys.executable, "-IB", os.path.abspath(__file__),
+                                        "--legion-resume-check", candidate], stdin=subprocess.DEVNULL,
+                                       check=True)
+                    except (OSError, subprocess.CalledProcessError):
+                        print("Legion resume: worker unavailable", flush=True)
+                previous = candidate
+            last = offset
+        time.sleep(2)
 
 
 def _vc_env():
@@ -25134,7 +25404,7 @@ def clipboard_read(mock):
 #   S: Sysfs=/devices/virtual/misc/uhid/0005:045E:0B22.000B/input/input963
 # The correct discriminator is "P: Phys non-empty OR U: Uniq non-empty".
 # Measured on hardware:
-#   real BT Xbox pad     Phys=ac:f2:3c:8b:64:fe   Uniq=44:16:22:1f:74:5d
+#   real BT Xbox pad     Phys=(adapter address)   Uniq=(controller address)
 #   real wired pad       Phys=usb-0000:c3:00.4-1/input0   Uniq=(empty)
 #   Steam Input phantom  (28de:11ff)  Phys=(empty)  Uniq=(empty)
 #   OUR OWN uinput pad   (045e:028e)  Phys=(empty)  Uniq=(empty)
@@ -28011,7 +28281,7 @@ def mock_gaming():
         ],
         "game": {"appid": 1091500, "label": "Cyberpunk 2077"},
         "output": {"name": "DP-1", "internal": False},
-        "controllers": [{"uniq": "dc:2c:26:aa:bb:cc",
+        "controllers": [{"uniq": "00:00:5e:00:53:05",
                          "name": "Xbox Wireless Controller",
                          "battery_pct": 62, "battery_status": "Discharging"}],
         "session": "gamescope",
@@ -29461,7 +29731,7 @@ def mock_tv():
     return {
         "available": True,
         "backend": "webos",
-        "adapter": "LG webOS (10.7.0.205)",
+        "adapter": "LG webOS (192.0.2.10)",
         "backends": ["webos", "androidtv"],
         "tv_active": "webos",
         "ops": ["power_on", "power_off", "volume_up", "volume_down", "mute"],
@@ -29486,12 +29756,12 @@ def mock_steamlink():
     that stopped responding without ever disconnecting, and one never seen."""
     now = int(time.time())
     return {"available": True, "hosts": [
-        {"host": "emery-pc", "last": now - 900, "online": True,
+        {"host": "gaming-pc", "last": now - 900, "online": True,
          "reason": "connected", "last_seen": now - 42,
          "games": [{"appid": 3164500, "label": "Schedule I"},
                    {"appid": 1174180, "label": "Red Dead Redemption 2"},
                    {"appid": 271590, "label": "Grand Theft Auto V"}]},
-        {"host": "taylor-steamdeck", "last": now - 44536, "online": False,
+        {"host": "handheld", "last": now - 44536, "online": False,
          "reason": "offline (last seen 12h ago)", "last_seen": now - 44536,
          "games": [{"appid": 33230, "label": "Assassin's Creed II"},
                    {"appid": 220, "label": "Half-Life 2"}]},
@@ -31981,7 +32251,7 @@ class Handler(BaseHTTPRequestHandler):
                         "available": True, "enabled": False, "hold_ms": 1200,
                         "uniq": "", "uniq_present": False, "session": "desktop",
                         "controllers": [
-                            {"uniq": "44:16:22:1f:74:5d", "phys": "ac:f2:3c:8b:64:fe",
+                            {"uniq": "00:00:5E:00:53:02", "phys": "00:00:5E:00:53:01",
                              "name": "Xbox Wireless Controller", "readable": True}],
                     }, started)
                 elif guide_hold_available():
@@ -35842,6 +36112,7 @@ def _handheld_launcher(action):
 
 def main():
     p = argparse.ArgumentParser(description="Couchside box agent")
+    p.add_argument("--legion-resume-check", metavar="IDENTITY", help=argparse.SUPPRESS)
     p.add_argument("--handheld-launcher", choices=("check", "install", "open"),
                    help="check support, install the controller shortcut, or install and open it")
     p.add_argument("--port", type=int, default=None,
@@ -35877,6 +36148,17 @@ def main():
                    help="force-enable the HTTPS listener (overrides config "
                         "tls.enabled; ephemeral cert, not persisted; dev/CI)")
     args = p.parse_args()
+
+    if args.legion_resume_check is not None:
+        if not (args.mock or args.arm_boot_session or args.handheld_launcher) and _go2_supported():
+            # Finish the short target transaction even during service shutdown.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                _go2_recover(args.legion_resume_check)
+            except _GO2_ERRORS as exc:
+                print("Legion resume: recovery stopped (%s)" % type(exc).__name__, flush=True)
+        return
 
     if args.handheld_launcher:
         if args.mock or args.arm_boot_session:
@@ -35960,6 +36242,8 @@ def main():
     # comes back the way the user left it instead of the firmware default. Real
     # hardware only; waits for the OS/Steam to finish its own LED init first.
     if not args.mock:
+        if _go2_supported():
+            threading.Thread(target=_go2_resume_watch, daemon=True, name="go2-resume").start()
         threading.Thread(target=_vc_restore_steam,
                          daemon=True, name="vc-restore").start()
         threading.Thread(target=_led_restore_worker,
