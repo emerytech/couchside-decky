@@ -10,6 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test signed release inputs and local signer
+        run: |
+          python3 scripts/test-release-assets.py
+          python3 scripts/test-decky-signer.py
       - uses: pnpm/action-setup@v4
         with:
           version: 9

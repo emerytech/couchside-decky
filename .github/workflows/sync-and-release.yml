@@ -1,28 +1,12 @@
 name: Sync agent & release plugin
 
-# Keeps this Decky plugin in lockstep with the agent in emerytech/couchside so
-# the bundled agent never goes stale and a release is cut automatically when the
-# agent changes. The plugin installs THIS bundled (release-current) agent on-box
-# with a no-downgrade check — it does NOT fetch code from main at install time
-# (that would run unreviewed code as root), so keeping this bundle fresh is what
-# keeps installs current.
-#
-# Triggers:
-#   - repository_dispatch (agent-updated): fired by couchside's notify-decky
-#     workflow the moment agent/couchsided.py lands on main  -> instant release.
-#   - schedule: daily safety net in case a dispatch was missed.
-#   - workflow_dispatch: manual, with an optional force.
-#   - push to this repo's master touching the plugin source itself.
-#
-# Uses only the built-in GITHUB_TOKEN (same-repo release + commit-back). No PAT
-# or cross-repo secret is needed here, because the agent is pulled over the
-# public raw URL.
-
+# All triggers reconcile against published, signed Linux agent releases. The
+# separate local signer verifies the entire draft before making it public.
 on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Release even if the agent is unchanged"
+        description: "Stage a new draft even if the agent is unchanged"
         type: boolean
         default: false
   repository_dispatch:
@@ -30,11 +14,6 @@ on:
   schedule:
     - cron: "17 9 * * *"
   push:
-    # THIS REPO'S DEFAULT BRANCH IS master, NOT main. With `branches: [main]`
-    # this trigger silently never fired, so a change to the plugin's own source
-    # never cut a release -- releases only happened via the daily schedule or a
-    # manual dispatch. The agent-sync path was unaffected (schedule +
-    # repository_dispatch), which is why it went unnoticed.
     branches: [master]
     paths:
       - "src/**"
@@ -51,77 +30,101 @@ concurrency:
 
 jobs:
   sync-release:
+    if: github.repository == 'emerytech/couchside-decky' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Require a clean release queue
+        id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          drafts="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft) | .id')"
+          if [[ -n "$drafts" ]]; then
+            echo "::error::A Decky draft is waiting. Finish signing or review it before staging another."
+            exit 1
+          fi
+          published="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          [[ "$published" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 1
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
         with:
+          # A queued run or retry must see any previous sync commit.
+          ref: master
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Pull the current agent from couchside main
+      - name: Test signed release inputs and local signer
         run: |
-          curl -fsSL \
-            https://raw.githubusercontent.com/emerytech/couchside/main/agent/couchsided.py \
-            -o defaults/couchsided.py
-          python3 -m py_compile defaults/couchsided.py   # never ship a broken bundle
-          # A cached pre-controller agent would leave the Quick Access action unusable.
+          python3 scripts/test-release-assets.py
+          python3 scripts/test-decky-signer.py
+
+      - name: Verify and sync the signed agent bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_assets.py sync
+
+      - name: Check the verified agent and service
+        run: |
+          python3 -m py_compile defaults/couchsided.py
           python3 -IB defaults/couchsided.py --help > "$RUNNER_TEMP/couchside-help.txt"
           grep -Fq -- '--handheld-launcher {check,install,open}' "$RUNNER_TEMP/couchside-help.txt"
-          # The systemd unit is install.sh's template, synced verbatim. This
-          # plugin used to keep its own copy, and when install.sh moved
-          # config.json to a user-owned path the copy never learned about it —
-          # Decky-only boxes ended up unable to save any setting. One template
-          # means an install-layout change reaches Decky automatically.
-          curl -fsSL \
-            https://raw.githubusercontent.com/emerytech/couchside/main/agent/couchside.service \
-            -o defaults/couchside.service
           for ph in __USER__ __UID__ __EXEC__ __CONFIG__; do
             grep -q -- "$ph" defaults/couchside.service \
               || { echo "unit template lost placeholder $ph" >&2; exit 1; }
           done
-          mkdir -p defaults/crimson-saber
-          for cue in ignition deactivation deactivation-menu; do
-            curl -fsSL "https://raw.githubusercontent.com/emerytech/couchside/main/agent/crimson-saber/$cue.wav" -o "defaults/crimson-saber/$cue.wav"
-          done
-          # Aerial-screensaver player the agent's /api/screensaver drives.
-          # Optional in older mains; required to parse when present.
-          if curl -fsSL \
-              https://raw.githubusercontent.com/emerytech/couchside/main/agent/couchside-screensaver.sh \
-              -o defaults/couchside-screensaver.sh; then
-            bash -n defaults/couchside-screensaver.sh
-          else
-            rm -f defaults/couchside-screensaver.sh
-          fi
-          # Branded Steam capsule art for the screensaver tile (plain PNGs the
-          # agent drops into Steam's grid folder). Optional; skip any that 404.
-          mkdir -p defaults/steam-grid
-          for art in screensaver-portrait screensaver-landscape screensaver-logo; do
-            curl -fsSL \
-              "https://raw.githubusercontent.com/emerytech/couchside/main/agent/steam-grid/$art.png" \
-              -o "defaults/steam-grid/$art.png" || rm -f "defaults/steam-grid/$art.png"
-          done
+          bash -n defaults/couchside-screensaver.sh
 
-      - name: Decide whether to release
+      - name: Decide whether to stage a draft
         id: decide
+        env:
+          PUBLISHED: ${{ steps.queue.outputs.published }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
         run: |
-          agent_changed=false
-          # couchside.service is included: an install-layout change (e.g. moving
-          # config.json to a user-owned path) touches only the unit, and without
-          # it here the scheduled run would see "unchanged" and never ship the fix.
-          git diff --quiet -- defaults/couchsided.py defaults/couchside-screensaver.sh \
-            defaults/couchside.service defaults/crimson-saber || agent_changed=true
+          git merge-base --is-ancestor "$PUBLISHED" HEAD
+          current="$(jq -er .version package.json)"
+          agent="$(grep -m1 '^VERSION = "' defaults/couchsided.py | cut -d'"' -f2)"
+          [[ "$agent" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 1
+          previous="${PUBLISHED#v}"
+          next="${previous%.*}.$((${previous##*.} + 1))"
+          tag="v$next"
+          assets=(defaults/couchsided.py defaults/couchside.service defaults/couchside-screensaver.sh
+                  defaults/crimson-saber defaults/steam-grid)
+          changes="$(git diff --name-only "$PUBLISHED" -- "${assets[@]}")"
+          plugin_changes="$(git diff --name-only "$PUBLISHED" HEAD -- src main.py plugin.json rollup.config.js)"
           release=false
-          case "${{ github.event_name }}" in
-            push|repository_dispatch|workflow_dispatch) release=true ;;
-            schedule) [ "$agent_changed" = true ] && release=true ;;
-          esac
-          [ "${{ github.event.inputs.force }}" = "true" ] && release=true
-          echo "agent_changed=$agent_changed" >> "$GITHUB_OUTPUT"
-          echo "release=$release" >> "$GITHUB_OUTPUT"
-          echo "event=${{ github.event_name }} agent_changed=$agent_changed release=$release"
+          resume=false
+          if [[ "$current" != "$previous" ]]; then
+            # A successful push followed by a failed draft creation is retryable
+            # only at the very same sync commit with identical verified inputs.
+            pending="$(git status --porcelain -- "${assets[@]}")"
+            if [[ "$current" != "$next" || -n "$pending" ||
+                  "$(git log -1 --format=%s)" != "chore: sync bundled agent to $agent, plugin $next" ]]; then
+              echo "::error::Unpublished package version or changed sync inputs. Review before retrying."
+              exit 1
+            fi
+            resume=true
+            release=true
+          elif [[ -n "$changes" || -n "$plugin_changes" || "$FORCE" == true ]]; then
+            release=true
+          fi
+          if [[ "$release" == true ]] && git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "::error::Tag $tag already exists. Review before retrying."
+            exit 1
+          fi
+          {
+            echo "release=$release"
+            echo "resume=$resume"
+            echo "version=$next"
+            echo "agent=$agent"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Nothing to do
         if: steps.decide.outputs.release != 'true'
-        run: echo "Agent unchanged on a non-forcing trigger; no release."
+        run: echo "Agent and plugin unchanged. No release needed."
 
       - uses: pnpm/action-setup@v4
         if: steps.decide.outputs.release == 'true'
@@ -174,14 +177,15 @@ jobs:
 
       - name: Build & package
         if: steps.decide.outputs.release == 'true'
-        id: build
+        env:
+          RESUME: ${{ steps.decide.outputs.resume }}
+          VERSION: ${{ steps.decide.outputs.version }}
         run: |
           pnpm install --frozen-lockfile
-          npm version patch --no-git-tag-version >/dev/null   # unique tag per release
-          version="$(node -p "require('./package.json').version")"
-          agent_ver="$(grep -m1 '^VERSION' defaults/couchsided.py | cut -d'"' -f2)"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "agent_ver=$agent_ver" >> "$GITHUB_OUTPUT"
+          if [[ "$RESUME" != true ]]; then
+            npm version patch --no-git-tag-version >/dev/null
+          fi
+          [[ "$(jq -er .version package.json)" == "$VERSION" ]] || exit 1
           pnpm exec tsc --noEmit
           node scripts/test-virtual-controller.cjs
           node scripts/test-console-navigation.cjs
@@ -207,30 +211,33 @@ jobs:
           sha256sum Couchside.tar.gz > SHA256SUMS
 
       - name: Commit synced agent + version bump
-        if: steps.decide.outputs.release == 'true'
+        if: steps.decide.outputs.release == 'true' && steps.decide.outputs.resume != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT: ${{ steps.decide.outputs.agent }}
+          VERSION: ${{ steps.decide.outputs.version }}
         run: |
           git config user.name  "couchside-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add defaults/couchsided.py defaults/couchside.service defaults/crimson-saber package.json
-          git add defaults/couchside-screensaver.sh 2>/dev/null || true
-          if git diff --cached --quiet; then
-            echo "nothing to commit"
-          else
-            git commit -m "chore: sync bundled agent to ${{ steps.build.outputs.agent_ver }}, plugin ${{ steps.build.outputs.version }}"
-            git push
-          fi
+          git add defaults/couchsided.py defaults/couchside.service defaults/couchside-screensaver.sh \
+            defaults/crimson-saber defaults/steam-grid package.json
+          git commit -m "chore: sync bundled agent to $AGENT, plugin $VERSION"
+          git -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/master
 
-      - name: Publish release
+      - name: Stage a draft for local verification and signing
         if: steps.decide.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          AGENT: ${{ steps.decide.outputs.agent }}
+          VERSION: ${{ steps.decide.outputs.version }}
         run: |
-          tag="v${{ steps.build.outputs.version }}"
-          notes="Auto-built plugin bundling agent ${{ steps.build.outputs.agent_ver }}. The plugin installs this bundled agent on-box with a no-downgrade check; it does not fetch code at install time. Verify Couchside.tar.gz against SHA256SUMS."
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" Couchside.tar.gz SHA256SUMS --clobber
-          else
-            gh release create "$tag" Couchside.tar.gz SHA256SUMS \
-              --title "Couchside Decky plugin $tag" \
-              --notes "$notes"
+          commit="$(git rev-parse HEAD)"
+          remote="$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)"
+          if [[ "$remote" != "$commit" ]]; then
+            echo "::error::Master moved before draft creation. Review the pending sync commit."
+            exit 1
           fi
+          tag="v$VERSION"
+          notes="Auto-built plugin bundling agent $AGENT. The plugin verifies the signature on SHA256SUMS and checks Couchside.tar.gz before installing."
+          gh release create "$tag" Couchside.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --draft --target "$commit" --title "Couchside Decky plugin $tag" --notes "$notes"
