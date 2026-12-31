@@ -82,7 +82,7 @@ def package(release, *, signed):
 
 
 def authorize(previous, candidate, bundle):
-    """Only the patch number and nine independently signed files may differ."""
+    """Allow a patch bump and precisely the independently signed agent inputs."""
     old, before, baseline, _ = previous
     new, after, actual, sums = candidate
     major, minor, patch = r.version(old)
@@ -90,9 +90,14 @@ def authorize(previous, candidate, bundle):
     require(after == bundle[0] and r.version(after) > r.version(before),
             "expected a newer, matching agent")
     expected = dict(baseline)
-    require(set(bundle[1]) == set(r.FILES), "incomplete signed agent")
+    require(set(bundle[1]) in (set(r.FILES), set(r.FILES + r.PORTAL_FILES)),
+            "incomplete signed agent")
+    require((set(baseline) & set(r.PORTAL_FILES)).issubset(bundle[1]),
+            "missing previously signed Portal setup")
     for name, data in bundle[1].items():
-        expected[name] = (baseline[name][0], data)
+        # The optional set can be introduced only at the exact reviewed paths.
+        mode = 0o644 if name in r.PORTAL_FILES else baseline[name][0]
+        expected[name] = (mode, data)
     mode, manifest = baseline["package.json"]
     entry = f'"version": "{old}"'.encode()
     require(manifest.count(entry) == 1, "unexpected package version field")
@@ -223,6 +228,8 @@ def reconcile(state, key=None, now=None):
     if latest_version == agent:
         require(not drafts, "a plugin-only draft needs local review and manual signing")
         signed_files = r.agent_bundle(latest)[1]
+        require(set(baseline[2]) & set(r.PORTAL_FILES) == set(signed_files) & set(r.PORTAL_FILES),
+                "released Portal companions differ from signed agent")
         require(all(baseline[2][name][1] == data for name, data in signed_files.items()),
                 "released bundle differs from the signed agent")
         state.update(verified=fingerprint, checked=now)

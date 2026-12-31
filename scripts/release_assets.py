@@ -15,6 +15,10 @@ PUBLIC_KEY = b"""-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA+9aBnheHC7N3J9JNfkP2PoBf89SCkBxmqlZ/2lrcwGA=
 -----END PUBLIC KEY-----
 """
+BACKUP_KEY = b"""-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAtW4oYkhFGiWZ8nM8u3ldwecPekFQHdabdTI807VoUmE=
+-----END PUBLIC KEY-----
+"""
 
 # The Linux release flattens these files. Only these fixed paths may be written.
 FILES = (
@@ -28,6 +32,9 @@ FILES = (
     "defaults/steam-grid/screensaver-landscape.png",
     "defaults/steam-grid/screensaver-logo.png",
 )
+PORTAL = ("portal_addon.py", "portal_display.py", "portal_shortcut.py", "portal-release.json")
+PORTAL_FILES = tuple("defaults/" + name for name in
+                     (*PORTAL, "portal-SHA256SUMS", "portal-SHA256SUMS.sig"))
 
 
 def _get(repo, path, accept):
@@ -65,15 +72,45 @@ def verify(sums: bytes, sig: bytes):
         raise ValueError("invalid checksum manifest or signature size")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        (root / "public.pem").write_bytes(PUBLIC_KEY)
         (root / "sums").write_bytes(sums)
         (root / "sig").write_bytes(sig)
-        result = subprocess.run([
-            "openssl", "pkeyutl", "-verify", "-pubin", "-inkey", "public.pem",
-            "-rawin", "-in", "sums", "-sigfile", "sig",
-        ], cwd=root, capture_output=True, timeout=15)
-        if result.returncode:
-            raise ValueError("invalid release signature")
+        for key in (PUBLIC_KEY, BACKUP_KEY):
+            (root / "public.pem").write_bytes(key)
+            result = subprocess.run([
+                "openssl", "pkeyutl", "-verify", "-pubin", "-inkey", "public.pem",
+                "-rawin", "-in", "sums", "-sigfile", "sig",
+            ], cwd=root, capture_output=True, timeout=15)
+            if result.returncode == 0:
+                return key
+        raise ValueError("invalid release signature")
+
+
+def _check_portal(bundle, key):
+    """Validate signed setup data without opening the runtime or importing helper code."""
+    for name in PORTAL[:3]:
+        data = bundle["defaults/" + name]
+        if not 0 < len(data) <= 1 << 20:
+            raise ValueError("invalid Portal helper size")
+        compile(data, name, "exec")
+    pins = re.findall(rb"^PINNED\b.*$", bundle["defaults/portal_addon.py"], re.M)
+    if len(pins) != 1 or not re.fullmatch(rb"PINNED = \{\}(?:[ \t]+#.*)?", pins[0]):
+        raise ValueError("Portal registration must be portable")
+    data = bundle["defaults/portal-release.json"]
+    if len(data) > 2048:
+        raise ValueError("oversized Portal catalog")
+    pairs = json.loads(data, object_pairs_hook=list)
+    if not isinstance(pairs, list) or len(pairs) != 6 or not data.lstrip().startswith(b"{"):
+        raise ValueError("invalid Portal catalog")
+    meta = dict(pairs)
+    if (set(meta) != {"archive", "key", "manifest", "size", "version", "portable"}
+            or meta["portable"] is not True or type(meta["size"]) is not int
+            or not 0 < meta["size"] <= 256 << 20
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+", str(meta["version"]))
+            or meta["key"] != hashlib.sha256(key).hexdigest()
+            or not all(isinstance(meta[k], str) and re.fullmatch("[0-9a-f]{64}", meta[k])
+                       for k in ("archive", "manifest"))):
+        raise ValueError("invalid Portal catalog or signing key")
+    return meta
 
 
 def version(v: str):
@@ -121,7 +158,8 @@ def _source_version(source):
 def agent_bundle(release):
     v = _linux_version(release)
     sums = asset(AGENT, release, "SHA256SUMS")
-    verify(sums, asset(AGENT, release, "SHA256SUMS.sig"))
+    sig = asset(AGENT, release, "SHA256SUMS.sig")
+    key = verify(sums, sig)
     hashes = {}
     for line in sums.decode("ascii").splitlines():
         entry = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9][a-zA-Z0-9._-]*)", line)
@@ -142,24 +180,44 @@ def agent_bundle(release):
     bundle = {path: checked(Path(path).name) for path in FILES}
     if _source_version(bundle["defaults/couchsided.py"]) != version(v):
         raise ValueError("agent source disagrees with release tag")
+    names = {a["name"] for a in release.get("assets", ())}
+    if {*PORTAL, "Couchside-Portal.tar"}.intersection(hashes.keys() | names):
+        if not set(PORTAL).issubset(hashes):
+            raise ValueError("partial or unsigned Portal release")
+        for name in PORTAL:
+            bundle["defaults/" + name] = checked(name)
+        meta = _check_portal(bundle, key)
+        # Hosted separately. Never fetch or bundle the runtime, even if a
+        # release lists it in the checksum file.
+        if hashes.get("Couchside-Portal.tar", meta["archive"]) != meta["archive"]:
+            raise ValueError("Portal archive checksum mismatch")
+        bundle["defaults/portal-SHA256SUMS"] = sums
+        bundle["defaults/portal-SHA256SUMS.sig"] = sig
     return v, bundle
 
 
 def sync(root: Path):
     v, bundle = agent_bundle(latest_agent())
     root = root.resolve()
-    for path in bundle:
+    current = {}
+    for path in (*FILES, *PORTAL_FILES):
         target = root / path
-        if target.resolve() != target or not target.is_file():
+        if target.resolve() != target or target.is_symlink():
             raise ValueError(f"not a regular checkout file: {path}")
-    current = {path: (root / path).read_bytes() for path in bundle}
+        if path in PORTAL_FILES and not target.exists():
+            continue
+        if not target.is_file() or target.stat().st_nlink != 1:
+            raise ValueError(f"not a regular checkout file: {path}")
+        current[path] = target.read_bytes()
+    if set(current) - set(bundle):
+        raise ValueError("refusing to drop existing signed Portal companions")
     installed = _source_version(current["defaults/couchsided.py"])
     if version(v) < installed:
         raise ValueError("refusing to downgrade the bundled agent")
     if version(v) == installed and current != bundle:
         raise ValueError("bundled assets changed without an agent version bump")
     for path, data in bundle.items():
-        if current[path] != data:
+        if current.get(path) != data:
             (root / path).write_bytes(data)
     return v
 

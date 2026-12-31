@@ -188,6 +188,22 @@ class ReleaseTest(unittest.TestCase):
                 s.reconcile({}, self.key)
         self.assertEqual(self.writes, [])
 
+    def test_allow_only_complete_verified_companions_with_exact_bytes(self):
+        old = s.package(self.prior, signed=True)
+        signed = {path: path.encode() for path in r.PORTAL_FILES}
+        self.stage(self.draft, {**self.new, **signed}, False)
+        candidate = s.package(self.draft, signed=False)
+        version, base = self.bundle(self.latest)
+        files = {**base, **signed}
+        s.authorize(old, candidate, (version, files))
+        for path in signed:
+            with patch.dict(files, {path:b"other"}), self.assertRaises(ValueError):
+                s.authorize(old, candidate, (version, files))
+            with patch.dict(files), self.assertRaises(ValueError):
+                del files[path]
+                s.authorize(old, candidate, (version, files))
+        self.assertEqual(self.writes, [])
+
     def test_untrusted_baseline_and_rollback(self):
         with self.assertRaises(ValueError):
             s.reconcile({"plugin":"0.2.116"}, self.key)

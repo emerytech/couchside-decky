@@ -58,6 +58,7 @@ class RestartGrant(unittest.TestCase):
         fs.fchown = lambda fd, uid, gid: self.assertEqual((uid, gid), (0, 0))
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir=str(self.root), pw_name="deck")
         ctx = patch.multiple(m, os=fs, _run=self.run_cmd, _plugin_dir=lambda: str(self.root),
+                             _install_agent=lambda *_, **kw: False,  # no real account transition
                              _migrate_legacy_config=lambda *_: False, _target_user=lambda: "deck",
                              pwd=SimpleNamespace(getpwnam=lambda _: account),
                              STATE_DIR=str(self.root), UNIT_DST=str(self.unit),

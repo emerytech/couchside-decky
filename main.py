@@ -22,7 +22,9 @@ Frontend-callable methods:
     self_update()        -> {ok, updated?, version?, error?}  verified plugin self-update
 """
 
+import base64
 import errno
+from pathlib import Path
 import hashlib
 import json
 import time
@@ -102,6 +104,10 @@ RELEASE_PUBKEY_PEM = """-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA+9aBnheHC7N3J9JNfkP2PoBf89SCkBxmqlZ/2lrcwGA=
 -----END PUBLIC KEY-----
 """
+RELEASE_PUBKEY_PEM_BACKUP = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAtW4oYkhFGiWZ8nM8u3ldwecPekFQHdabdTI807VoUmE=
+-----END PUBLIC KEY-----
+"""
 # Tarball is ~2 MB; anything past this is wrong and gets cut off mid-stream.
 UPDATE_MAX_BYTES = 30 * 1024 * 1024
 UPDATE_TIMEOUT_S = 30
@@ -160,20 +166,84 @@ def _install_saber_sounds(pdir, pw):
                            stdin=source, check=True, **identity)
 
 
-def _daemon_version(path: str):
-    """Parse the top-level `VERSION = "x.y.z"` string from a couchsided.py file.
-    Returns the version string, or None if the file is missing/unreadable or has
-    no recognizable VERSION line. Used for the no-downgrade check at install."""
-    import re
-    try:
-        with open(path) as f:
-            for line in f:
-                m = re.match(r'''\s*VERSION\s*=\s*["']([^"']+)["']''', line)
-                if m:
-                    return m.group(1)
-    except OSError:
-        pass
-    return None
+_PORTAL = ("portal_addon.py", "portal_display.py", "portal_shortcut.py", "portal-release.json")
+_PROOF = ("portal-SHA256SUMS", "portal-SHA256SUMS.sig")
+
+
+def _bundle_file(path, limit):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not 0 < info.st_size <= limit or info.st_mode & 0o022):
+        raise ValueError(f"Unsafe bundled service file: {path.name}")
+    return path.read_bytes()
+
+
+def _verified_agent(defaults):
+    """The Decky archive authenticates the plugin. Recheck the Linux proof too,
+    binding every Portal helper and its catalog to the exact bundled daemon.
+    All inputs come from the plugin, never the user's installation directory.
+    """
+    defaults = Path(defaults)
+    if os.path.lexists(defaults/"Couchside-Portal.tar"):
+        raise ValueError("Portal runtime must not be bundled with Decky")
+    files = {"couchsided.py": _bundle_file(defaults/"couchsided.py", 16 << 20)}
+    if not any(os.path.lexists(defaults/name) for name in _PORTAL + _PROOF):
+        return files  # older agent release without Portal support
+    sums = _bundle_file(defaults/_PROOF[0], 65536)
+    signature = _bundle_file(defaults/_PROOF[1], 64)
+    with tempfile.TemporaryDirectory() as tmp:
+        manifest, sig = Path(tmp)/"sums", Path(tmp)/"sig"
+        manifest.write_bytes(sums)
+        sig.write_bytes(signature)
+        key = _verify_sums(tmp, manifest, sig)
+    hashes = {}
+    for line in sums.decode("ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9][a-zA-Z0-9._-]*)", line)
+        if not match or match[2] in hashes:
+            raise ValueError("Invalid signed checksum manifest")
+        hashes[match[2]] = match[1]
+    for name in _PORTAL:
+        files[name] = _bundle_file(defaults/name, 2048 if name.endswith(".json") else 1 << 20)
+    for name, data in files.items():
+        if hashlib.sha256(data).hexdigest() != hashes.get(name):
+            raise ValueError(f"Bundled service checksum mismatch: {name}")
+    catalog = json.loads(files["portal-release.json"], object_pairs_hook=list)
+    if (len(catalog) != 6 or dict(catalog).get("key") != hashlib.sha256(key).hexdigest()
+            or ("Couchside-Portal.tar" in hashes and
+                dict(catalog).get("archive") != hashes["Couchside-Portal.tar"])):
+        raise ValueError("Unexpected Portal release or signing key")
+    return files
+
+
+def _install_agent(pdir, pw, *, manual):
+    """Only a privilege-dropped worker may inspect or write the home tree."""
+    if (not _MIN_HUMAN_UID <= pw.pw_uid < _MAX_HUMAN_UID or pw.pw_gid <= 0
+            or not os.path.isabs(pw.pw_dir) or pw.pw_dir == "/"
+            or (os.path.exists(UNIT_DST) and _service_user() != pw.pw_name)):
+        raise RuntimeError("Sign in to the account that runs Couchside.")
+    defaults = Path(pdir)/"defaults"
+    files = _verified_agent(defaults)
+    if manual:
+        for name in ("couchside-screensaver.sh", "steam-grid/screensaver-portrait.png",
+                     "steam-grid/screensaver-landscape.png", "steam-grid/screensaver-logo.png"):
+            if os.path.lexists(defaults/name):
+                files[name] = _bundle_file(defaults/name, 4 << 20)
+    payload = {name: base64.b64encode(data).decode("ascii") for name, data in files.items()}
+    # Decky may put the plugin under a root-only parent. Pass the reviewed
+    # worker and validated bytes directly, with a clean subprocess environment.
+    worker = _bundle_file(defaults/"agent_refresh.py", 65536).decode()
+    result = subprocess.run(
+        ["/usr/bin/python3", "-IBS", "-c", worker, "install" if manual else "refresh"],
+        input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd="/", env={"HOME": pw.pw_dir, "PATH": "/usr/bin:/bin"}, timeout=30,
+        user=pw.pw_uid, group=pw.pw_gid, extra_groups=[], umask=0o077)
+    if result.returncode == 3:
+        raise RuntimeError("Close Portal and disconnect any active session, then retry.")
+    if result.returncode == 4:
+        raise RuntimeError("Keeping a private Portal registration. Use its original installer.")
+    if result.returncode not in (0, 10):
+        raise RuntimeError("Could not safely refresh the Couchside installation.")
+    return result.returncode == 10  # daemon or companion set changed
 
 
 def _ver_tuple(v: str):
@@ -974,20 +1044,21 @@ def _fetch_latest_release():
     return version, assets
 
 
-def _verify_release(staging, tarball, sums, sig):
-    """Reject the download unless (1) SHA256SUMS' Ed25519 signature checks out
-    against the embedded maintainer pubkey and (2) the tarball's sha256 matches
-    its SHA256SUMS entry. Raises with a precise reason on any failure."""
-    # (1) signature FIRST: an attacker who controls the download can write any
-    # SHA256SUMS they like; only the offline-key signature makes it meaningful.
+def _verify_sums(staging, sums, sig):
     pub = os.path.join(staging, "release-pub.pem")
-    with open(pub, "w") as f:
-        f.write(RELEASE_PUBKEY_PEM)
-    p = _run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub,
-              "-rawin", "-in", sums, "-sigfile", sig])
-    if p.returncode != 0:
-        raise ValueError("release signature verification FAILED: %s"
-                         % (p.stderr.strip() or p.stdout.strip() or "openssl error"))
+    for key in (RELEASE_PUBKEY_PEM, RELEASE_PUBKEY_PEM_BACKUP):
+        with open(pub, "w") as f:
+            f.write(key)
+        p = _run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub,
+                  "-rawin", "-in", str(sums), "-sigfile", str(sig)])
+        if p.returncode == 0:
+            return key.encode()
+    raise ValueError("release signature verification FAILED")
+
+
+def _verify_release(staging, tarball, sums, sig):
+    """Check the signature before trusting the tarball hash."""
+    _verify_sums(staging, sums, sig)
     # (2) tarball hash against the now-trusted SHA256SUMS
     h = hashlib.sha256()
     with open(tarball, "rb") as f:
@@ -1094,24 +1165,20 @@ class Plugin:
         if not os.path.isfile(src_daemon):
             return
         changed = False
-        # (1) refresh the on-disk service when the vendored copy is strictly newer
+        # Repair missing companions even when install.sh installed this same
+        # agent already. Restart once for either change, including a repair
+        # of the helpers. Leave a busy or privately provisioned box alone.
         try:
             pw = pwd.getpwnam(_target_user())
-            install_dir = os.path.join(pw.pw_dir, ".local", "opt", "couchside")
-            dst_daemon = os.path.join(install_dir, "couchsided.py")
-            vendored = _daemon_version(src_daemon)
-            installed = _daemon_version(dst_daemon) if os.path.exists(dst_daemon) else None
-            if vendored and (installed is None or _ver_gt(vendored, installed)):
-                _run(["python3", "-m", "py_compile", src_daemon], check=True)
-                os.makedirs(install_dir, exist_ok=True)
-                _install_saber_sounds(pdir, pw)
-                shutil.copyfile(src_daemon, dst_daemon)
-                os.chmod(dst_daemon, 0o755)
-                _chown(install_dir, pw.pw_uid, pw.pw_gid, recursive=True)
-                log.info("couchside: on-load service refresh %s -> %s", installed, vendored)
-                changed = True
+            changed = _install_agent(pdir, pw, manual=False)
         except Exception:
-            log.exception("couchside: on-load service refresh skipped")
+            log.exception("couchside: on-load service refresh deferred")
+            return
+        if changed:
+            try:
+                _install_saber_sounds(pdir, pw)
+            except Exception:
+                log.exception("couchside: audio defaults refresh deferred")
         # (1b) repair the config path on boxes installed by a pre-fix plugin.
         # Those got config.json root-owned in ETC_DIR and a unit with no
         # --config, so the agent silently could not save anything (every TV
@@ -1185,69 +1252,12 @@ class Plugin:
             if not os.path.isfile(f):
                 raise FileNotFoundError(f"bundled service file missing: {f}")
 
-        # sanity: the bundled daemon compiles
-        _run(["python3", "-m", "py_compile", src_daemon], check=True)
-
-        # (c) daemon -> ~/.local/opt/couchside
-        # Install the VENDORED, release-reviewed defaults/couchsided.py that ships
-        # in this plugin tarball. We deliberately do NOT fetch the service live from
-        # GitHub main at install time: this backend runs as ROOT, and a live fetch
-        # would have root execute whatever happens to be on main at that moment —
-        # unreviewed, unpinned code. The release automation refreshes this vendored
-        # copy on every plugin release, so it is always the current reviewed service
-        # and a live fetch is both unnecessary and unsafe.
-        #
-        # Preserve the original no-downgrade intent by version, not by network:
-        # compare the vendored VERSION against any already-installed service and
-        # install the vendored one only when it is newer-or-equal. Never downgrade
-        # a box whose installed service is somehow newer than the vendored copy.
-        install_dir = os.path.join(home, ".local", "opt", "couchside")
-        os.makedirs(install_dir, exist_ok=True)
-        dst_daemon = os.path.join(install_dir, "couchsided.py")
-        vendored_ver = _daemon_version(src_daemon)
-        installed_ver = _daemon_version(dst_daemon) if os.path.exists(dst_daemon) else None
-        # Install the vendored copy unless a strictly-newer service is already there.
-        # Unknown installed version (can't parse) => treat as older and (re)install.
-        if installed_ver is not None and _ver_gt(installed_ver, vendored_ver):
-            log.info("couchside: keeping installed service %s (newer than vendored %s)",
-                     installed_ver, vendored_ver)
-        else:
-            _install_saber_sounds(pdir, pw)
-            shutil.copyfile(src_daemon, dst_daemon)
-        os.chmod(dst_daemon, 0o755)
-        # Aerial-screensaver player (optional: only bundled in plugin >= 0.2.10).
-        # The service's /api/screensaver launches it through a Steam shortcut.
-        # Installed under the DISPLAY NAME "Couchside Screensaver": Steam
-        # titles the non-Steam tile from the file basename. The old ugly
-        # "couchside-screensaver.sh" tile (pre-2.9.20 boxes) is left for the
-        # agent's dual-match to keep alive; the agent registers/renames on next
-        # screensaver start.
-        src_saver = os.path.join(pdir, "defaults", "couchside-screensaver.sh")
-        if os.path.isfile(src_saver):
-            dst_saver = os.path.join(install_dir, "Couchside Screensaver")
-            shutil.copyfile(src_saver, dst_saver)
-            os.chmod(dst_saver, 0o755)
-        # Branded Steam capsule art the agent drops into Steam's grid folder so
-        # the tile shows a real Couchside capsule, not the placeholder.
-        grid_dst = os.path.join(install_dir, "steam-grid")
-        for art in ("screensaver-portrait.png", "screensaver-landscape.png",
-                    "screensaver-logo.png"):
-            src_art = os.path.join(pdir, "defaults", "steam-grid", art)
-            if os.path.isfile(src_art):
-                os.makedirs(grid_dst, exist_ok=True)
-                shutil.copyfile(src_art, os.path.join(grid_dst, art))
-        # Only fix ownership of what we just created. Chowning all of ~/.local
-        # would recurse into the user's Steam library (tens of GB) and blow up
-        # on the broken symlinks in old steam-runtime trees. makedirs may have
-        # created ~/.local and ~/.local/opt as root, so touch those two nodes
-        # too, but never their subtrees.
-        _chown(install_dir, uid, gid, recursive=True)
-        for parent in (os.path.join(home, ".local", "opt"),
-                       os.path.join(home, ".local")):
-            try:
-                os.chown(parent, uid, gid)
-            except OSError:
-                pass
+        # (c) Install the reviewed, bundled daemon and optional setup files
+        # as the desktop user. Never chown the entire tree (saved pairings,
+        # active runtime, cached downloads) or follow links in it as root.
+        dst_daemon = os.path.join(home, ".local", "opt", "couchside", "couchsided.py")
+        _install_agent(pdir, pw, manual=True)
+        _install_saber_sounds(pdir, pw)
 
         # (d) token: canonical /etc/couchside/token, restored from the agent's
         # mirror if an OS update dropped it (see _ensure_token), mirror refreshed.
@@ -1717,7 +1727,10 @@ class Plugin:
                     raise ValueError(f"tarball version {shipped!r} != release v{latest}")
                 _run(["python3", "-m", "py_compile",
                       os.path.join(newdir, "main.py"),
+                      os.path.join(newdir, "defaults", "agent_refresh.py"),
                       os.path.join(newdir, "defaults", "couchsided.py")], check=True)
+
+                _verified_agent(Path(newdir) / "defaults")
 
                 # Swap: current dir -> backup (kept for manual rollback until
                 # the next update), verified new tree in, root-owned throughout —
