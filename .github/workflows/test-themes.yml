@@ -16,6 +16,7 @@ jobs:
         run: |
           python3 scripts/test-release-assets.py
           python3 scripts/test-decky-signer.py
+          python3 scripts/test-portal-refresh.py
       - uses: pnpm/action-setup@v4
         with:
           version: 9

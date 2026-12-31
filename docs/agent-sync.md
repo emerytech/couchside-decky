@@ -5,19 +5,43 @@ release assets are inputs. A source commit, Windows release, prerelease or
 incomplete asset upload cannot by itself advance the public Decky version.
 
 1. The local worker polls GitHub. When a newer agent is ready it verifies the
-   signed checksums, version and nine bundled files, then sends the
+   signed checksums, version, nine core files and any Portal setup files, then sends the
    `agent-updated` repository event. The daily sync and manual workflow
    dispatch also check for changes. Leave **force** off for an ordinary retry.
 2. Actions repeats the checks, runs the plugin tests and builds the next patch
    as a draft. The previous public download stays available.
 3. The local worker checks the draft's commit, completed build, tag, archive
    paths, modes and contents. It compares every item with the previous signed
-   plugin. The only permitted changes are one patch bump and the nine files
+   plugin. The only permitted changes are one patch bump and the exact inputs
    from a newer, signed agent. The worker never runs downloaded plugin code.
 4. It signs the archive checksum, uploads the detached signature, verifies
    the draft downloads, publishes and checks the public download. A retry
    after a successful upload verifies the existing signature. It never replaces
    a signature. The release check also runs after publication and daily.
+
+## Optional Portal setup
+
+Releases without Portal remain valid for an older baseline. If a release
+advertises any Portal setup asset, require all four in its signed checksums
+and GitHub assets. The files are `portal_addon.py`, `portal_display.py`,
+`portal_shortcut.py` and `portal-release.json`. Keep the original Linux
+manifest and detached signature in the plugin as `portal-SHA256SUMS` and
+`portal-SHA256SUMS.sig`. The catalog pins the runtime archive and its signing
+key. The runtime lives outside the plugin and downloads only after approval.
+
+The first release containing plugin code changes needs manual review and
+signing. Update both pinned worker scripts after reviewing them. The signer
+can accept the complete optional set on subsequent agent upgrades, including
+its first appearance with a new agent version. Never silently drop an
+existing set. Both embedded Linux public keys are accepted. The catalog
+must match the key that actually signed the manifest.
+
+The installer checks the agent and helpers against that manifest. The
+unprivileged worker in `defaults/agent_refresh.py` checks for active sessions,
+stages replacements together and publishes the catalog last. It keeps
+private per-device registrations intact. A changed agent or repaired
+companion set triggers one service restart. A normal plugin reload with
+identical files leaves the running service alone.
 
 ## Local worker
 
@@ -61,10 +85,11 @@ draft, unexpected commit or failed build blocks publication. Inspect it before
 retrying. Do not bypass the guard by forcing another version. A newly approved
 signed plugin becomes the baseline for subsequent automatic agent updates.
 
-Use the two offline tests below when changing this process. They require no
+Use the offline tests below when changing this process. They require no
 GitHub credentials or release key.
 
 ```sh
 python3 scripts/test-release-assets.py
 python3 scripts/test-decky-signer.py
+python3 scripts/test-portal-refresh.py
 ```

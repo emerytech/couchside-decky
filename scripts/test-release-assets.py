@@ -1,6 +1,7 @@
 """Offline checks for the shared release reader and Decky bundle sync."""
 
 import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -97,7 +98,7 @@ class Bundle(unittest.TestCase):
         return "".join(f"{digest(v)}  {k}\n" for k, v in self.files.items()).encode()
 
     def fetch(self, repo, release, name):
-        self.assertEqual((repo, release), (r.AGENT, RELEASE))
+        self.assertEqual((repo, release), (r.AGENT, self.latest_agent.return_value))
         if name == "SHA256SUMS":
             return self.sums
         if name == "SHA256SUMS.sig":
@@ -111,6 +112,85 @@ class Bundle(unittest.TestCase):
         self.assertEqual(self.state(), {p: self.files[Path(p).name] for p in r.FILES})
         self.assertEqual(self.player.stat().st_mode & 0o777, 0o755)
         self.assertEqual(r.sync(self.root), "2.9.150")
+
+    def portal(self):
+        self.verify.return_value = r.PUBLIC_KEY
+        self.files.update({
+            "portal_addon.py": b'PINNED = {}  # portable\nraise RuntimeError("do not execute")\n',
+            "portal_display.py": b"pass\n",
+            "portal_shortcut.py": b"pass\n",
+            "portal-release.json": json.dumps(dict(
+                portable=True, version="1.0.0-beta.17", archive="a"*64, manifest="b"*64,
+                key=digest(r.PUBLIC_KEY), size=12345678)).encode(),
+        })
+        self.sums = self.manifest()
+
+    def test_optional_setup_and_signed_proof_only(self):
+        self.portal()
+        r.sync(self.root)
+        r.sync(self.root)
+        for path in r.PORTAL_FILES:
+            self.assertTrue((self.root / path).is_file())
+        self.assertEqual((self.root / "defaults/portal-SHA256SUMS").read_bytes(), self.sums)
+        self.assertFalse(any(call.args[-1].endswith(".tar") for call in self.asset.call_args_list))
+        self.assertFalse(list(self.root.rglob("*.tar")))
+
+    def test_runtime_never_downloaded_even_if_present_in_manifest(self):
+        self.portal()
+        self.sums += b"b"*64 + b"  Couchside-Portal.tar\n"
+        with self.assertRaises(ValueError):
+            r.sync(self.root)
+        self.sums = self.manifest() + b"a"*64 + b"  Couchside-Portal.tar\n"
+        r.sync(self.root)
+        self.assertFalse(any(call.args[-1].endswith(".tar") for call in self.asset.call_args_list))
+
+    def test_unsigned_partial_tampered_and_mixed_companions_stop_before_writes(self):
+        self.portal()
+        self.latest_agent.return_value = dict(RELEASE, assets=[{"name":"portal_addon.py"}])
+        valid = self.sums
+        for name in r.PORTAL:
+            self.sums = b"".join(line for line in valid.splitlines(True) if not line.endswith(name.encode()+b"\n"))
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                r.sync(self.root)
+            self.sums = valid
+            with patch.dict(self.files, {name:b"other"}), self.assertRaises(ValueError):
+                r.sync(self.root)
+        self.sums = b"".join(line for line in valid.splitlines(True) if b"portal" not in line)
+        with self.assertRaises(ValueError):
+            r.sync(self.root)
+        self.assertEqual(self.state(), self.original)
+        self.assertFalse(any((self.root / path).exists() for path in r.PORTAL_FILES))
+
+    def test_private_pin_wrong_key_and_invalid_metadata_rejected_even_if_signed(self):
+        self.portal()
+        meta = json.loads(self.files["portal-release.json"])
+        for change in (dict(key=digest(r.BACKUP_KEY)), dict(size=True), dict(size=257<<20),
+                       dict(portable=False), dict(version="../relative"), dict(archive="invalid"),
+                       dict(extra=True)):
+            with patch.dict(self.files, {"portal-release.json":json.dumps({**meta, **change}).encode()}):
+                self.sums = self.manifest()
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    r.sync(self.root)
+        self.files["portal_addon.py"] = b'PINNED = {"host":"test"}\n'
+        self.sums = self.manifest()
+        with self.assertRaises(ValueError):
+            r.sync(self.root)
+        self.assertEqual(self.state(), self.original)
+
+    def test_existing_setup_cannot_disappear_or_be_replaced_through_a_link(self):
+        self.portal()
+        linked = self.root / "defaults/portal_display.py"
+        linked.symlink_to(self.root / "missing")
+        with self.assertRaises(ValueError):
+            r.sync(self.root)
+        linked.unlink()
+        r.sync(self.root)
+        for name in r.PORTAL:
+            del self.files[name]
+        self.sums = self.manifest()
+        with self.assertRaises(ValueError):
+            r.sync(self.root)
+        self.assertTrue(linked.exists())
 
     def test_failed_signature_stops_before_payload(self):
         self.verify.side_effect = ValueError("bad signature")

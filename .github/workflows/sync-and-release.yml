@@ -18,6 +18,7 @@ on:
     paths:
       - "src/**"
       - "main.py"
+      - "defaults/agent_refresh.py"
       - "plugin.json"
       - "rollup.config.js"
 
@@ -61,6 +62,7 @@ jobs:
         run: |
           python3 scripts/test-release-assets.py
           python3 scripts/test-decky-signer.py
+          python3 scripts/test-portal-refresh.py
 
       - name: Verify and sync the signed agent bundle
         env:
@@ -69,7 +71,8 @@ jobs:
 
       - name: Check the verified agent and service
         run: |
-          python3 -m py_compile defaults/couchsided.py
+          python3 -m py_compile defaults/couchsided.py defaults/agent_refresh.py
+          python3 -c 'import main; main._verified_agent("defaults")'
           python3 -IB defaults/couchsided.py --help > "$RUNNER_TEMP/couchside-help.txt"
           grep -Fq -- '--handheld-launcher {check,install,open}' "$RUNNER_TEMP/couchside-help.txt"
           for ph in __USER__ __UID__ __EXEC__ __CONFIG__; do
@@ -92,9 +95,10 @@ jobs:
           next="${previous%.*}.$((${previous##*.} + 1))"
           tag="v$next"
           assets=(defaults/couchsided.py defaults/couchside.service defaults/couchside-screensaver.sh
-                  defaults/crimson-saber defaults/steam-grid)
+                  defaults/crimson-saber defaults/steam-grid defaults/portal_{addon,display,shortcut}.py
+                  defaults/portal-release.json defaults/portal-SHA256SUMS{,.sig})
           changes="$(git diff --name-only "$PUBLISHED" -- "${assets[@]}")"
-          plugin_changes="$(git diff --name-only "$PUBLISHED" HEAD -- src main.py plugin.json rollup.config.js)"
+          plugin_changes="$(git diff --name-only "$PUBLISHED" HEAD -- src main.py defaults/agent_refresh.py plugin.json rollup.config.js)"
           release=false
           resume=false
           if [[ "$current" != "$previous" ]]; then
@@ -221,6 +225,10 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git add defaults/couchsided.py defaults/couchside.service defaults/couchside-screensaver.sh \
             defaults/crimson-saber defaults/steam-grid package.json
+          if [[ -f defaults/portal-release.json ]]; then
+            git add defaults/portal_{addon,display,shortcut}.py defaults/portal-release.json \
+              defaults/portal-SHA256SUMS{,.sig}
+          fi
           git commit -m "chore: sync bundled agent to $AGENT, plugin $VERSION"
           git -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/master
 
