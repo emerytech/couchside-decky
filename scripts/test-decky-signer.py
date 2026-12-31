@@ -189,9 +189,11 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_allow_only_complete_verified_companions_with_exact_bytes(self):
+        installer = {s.REFRESH: b"reviewed installer", "main.py": r.PUBLIC_KEY+b"# agent_refresh.py"}
+        self.stage(self.prior, {**self.old, **installer}, True)
         old = s.package(self.prior, signed=True)
         signed = {path: path.encode() for path in r.PORTAL_FILES}
-        self.stage(self.draft, {**self.new, **signed}, False)
+        self.stage(self.draft, {**self.new, **installer, **signed}, False)
         candidate = s.package(self.draft, signed=False)
         version, base = self.bundle(self.latest)
         files = {**base, **signed}
@@ -202,6 +204,51 @@ class ReleaseTest(unittest.TestCase):
             with patch.dict(files), self.assertRaises(ValueError):
                 del files[path]
                 s.authorize(old, candidate, (version, files))
+        self.assertEqual(self.writes, [])
+
+    def test_portal_needs_reviewed_installer_before_dispatch_or_signing(self):
+        extras = {path: path.encode() for path in r.PORTAL_FILES}
+        version, core = self.bundle(self.latest)
+        self.stage(self.draft, {**self.new, **extras}, False)
+        with patch.object(r, "agent_bundle", return_value=(version, {**core, **extras})):
+            for drafts in ([], [self.draft]):
+                self.staged = drafts
+                with self.assertRaisesRegex(ValueError, "reviewed Decky installer"):
+                    s.reconcile({}, self.key)
+            self.staged = []
+            # Copying a file alongside the legacy installer is insufficient.
+            self.stage(self.prior, {**self.old, s.REFRESH: b"unused"}, True)
+            with self.assertRaisesRegex(ValueError, "reviewed Decky installer"):
+                s.reconcile({}, self.key)
+        self.assertEqual(self.writes, [])
+
+    def test_plugin_upgrade_requires_review_before_portal_agent_can_roll_forward(self):
+        installer = {s.REFRESH: b"reviewed installer", "main.py": r.PUBLIC_KEY+b"# agent_refresh.py"}
+        extras = {path: path.encode() for path in r.PORTAL_FILES}
+        version, core = self.bundle(self.latest)
+        self.stage(self.draft, {**self.new, **installer, **extras}, False)
+        with patch.object(r, "agent_bundle", return_value=(version, {**core, **extras})):
+            with self.assertRaisesRegex(ValueError, "reviewed Decky installer"):
+                s.reconcile({})
+            # A separately reviewed and signed plugin is now the baseline.
+            self.stage(self.prior, {**self.old, **installer}, True)
+            self.assertIn("would sign", s.reconcile({}))
+            self.stage(self.draft, {**self.new, **installer, **extras, s.REFRESH:b"modified"}, False)
+            with self.assertRaisesRegex(ValueError, "review manually"):
+                s.reconcile({})
+        self.assertEqual(self.writes, [])
+
+    def test_current_check_rejects_stale_or_missing_portal_installer(self):
+        extras = {path: path.encode() for path in r.PORTAL_FILES}
+        self.staged = []
+        self.stage(self.public, {**self.old, **extras}, True)
+        self.latest["tag_name"] = "agent-v2.9.150"
+        version, core = self.bundle(self.latest)
+        with patch.object(r, "agent_bundle", return_value=(version, {**core, **extras})):
+            with self.assertRaisesRegex(ValueError, "reviewed Decky installer"):
+                s.reconcile({})
+        with self.assertRaisesRegex(ValueError, "missing previously signed Portal"):
+            s.reconcile({})
         self.assertEqual(self.writes, [])
 
     def test_untrusted_baseline_and_rollback(self):

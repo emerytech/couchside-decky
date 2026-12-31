@@ -20,6 +20,7 @@ import release_assets as r
 ARCHIVE, SUMS, SIG = "Couchside.tar.gz", "SHA256SUMS", "SHA256SUMS.sig"
 WORKFLOW = "sync-and-release.yml"
 DAEMON = "defaults/couchsided.py"
+REFRESH = "defaults/agent_refresh.py"
 
 
 def require(ok, reason):
@@ -81,6 +82,25 @@ def package(release, *, signed):
     return plugin, daemon, files, sums
 
 
+def check_installer(baseline, signed_files):
+    """Never advance a legacy plugin with an agent requiring Portal setup.
+
+    A new installer changes plugin code and must first enter the baseline
+    through independent manual review. Merely adding the signed companions to
+    a legacy archive cannot make a legacy installer understand those files.
+    """
+    core, optional = set(r.FILES), set(r.PORTAL_FILES)
+    require(set(signed_files) in (core, core | optional), "incomplete signed agent")
+    existing = set(baseline) & optional
+    require(not existing or existing == optional, "incomplete Portal baseline")
+    if existing:
+        require(existing.issubset(signed_files), "missing previously signed Portal setup")
+    if optional.issubset(signed_files):
+        require(REFRESH in baseline and baseline[REFRESH][0] == 0o644
+                and bool(baseline[REFRESH][1]) and b"agent_refresh.py" in baseline["main.py"][1],
+                "Portal needs a reviewed Decky installer baseline before automatic updates")
+
+
 def authorize(previous, candidate, bundle):
     """Allow a patch bump and precisely the independently signed agent inputs."""
     old, before, baseline, _ = previous
@@ -90,10 +110,7 @@ def authorize(previous, candidate, bundle):
     require(after == bundle[0] and r.version(after) > r.version(before),
             "expected a newer, matching agent")
     expected = dict(baseline)
-    require(set(bundle[1]) in (set(r.FILES), set(r.FILES + r.PORTAL_FILES)),
-            "incomplete signed agent")
-    require((set(baseline) & set(r.PORTAL_FILES)).issubset(bundle[1]),
-            "missing previously signed Portal setup")
+    check_installer(baseline, bundle[1])
     for name, data in bundle[1].items():
         # The optional set can be introduced only at the exact reviewed paths.
         mode = 0o644 if name in r.PORTAL_FILES else baseline[name][0]
@@ -228,6 +245,7 @@ def reconcile(state, key=None, now=None):
     if latest_version == agent:
         require(not drafts, "a plugin-only draft needs local review and manual signing")
         signed_files = r.agent_bundle(latest)[1]
+        check_installer(baseline[2], signed_files)
         require(set(baseline[2]) & set(r.PORTAL_FILES) == set(signed_files) & set(r.PORTAL_FILES),
                 "released Portal companions differ from signed agent")
         require(all(baseline[2][name][1] == data for name, data in signed_files.items()),
@@ -236,7 +254,9 @@ def reconcile(state, key=None, now=None):
         return f"current: Decky {plugin}, agent {agent}"
 
     if not drafts:
-        r.agent_bundle(latest)  # a release can appear before its assets finish uploading
+        # Verify both sides before dispatch, including when a new Linux release
+        # becomes public ahead of a change to the Decky installer.
+        check_installer(baseline[2], r.agent_bundle(latest)[1])
         if key is None:
             return "would request a build"
         if state.get("requested") == fingerprint and 0 <= now-state["requested_at"] < 1800:
