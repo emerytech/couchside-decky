@@ -16,6 +16,7 @@ import sys
 import tempfile
 
 DAEMON = "couchsided.py"
+MENU = "controller_menu.py"
 HELPERS = ("portal_shortcut.py", "portal_display.py", "portal_addon.py")
 CATALOG = "portal-release.json"
 PORTAL = (*HELPERS, CATALOG)
@@ -135,9 +136,13 @@ def publish(base, files, previous):
 
 def install(home, files, manual):
     check(os.getuid() == os.geteuid() != 0)
-    check(set(files) <= {DAEMON, *PORTAL, SAVER, *GRID})
+    check(set(files) <= {DAEMON, MENU, *PORTAL, SAVER, *GRID})
     incoming = version(files[DAEMON])
     compile(files[DAEMON], DAEMON, "exec")
+    check((MENU in files) == (incoming >= (2, 9, 154)))
+    if MENU in files:
+        check(0 < len(files[MENU]) <= 1 << 20)
+        compile(files[MENU], MENU, "exec")
     companion = bool(set(files).intersection(PORTAL))
     if companion:
         check(set(PORTAL) <= set(files) and portable(files["portal_addon.py"]))
@@ -201,13 +206,17 @@ def install(home, files, manual):
                     changes[dest] = (files[name], 0o755 if name == SAVER else 0o644)
         if companion and any(previous[name] != (files[name], 0o600) for name in PORTAL):
             changes.update({name: (files[name], 0o600) for name in HELPERS})
+        if MENU in files:
+            previous[MENU] = current(base/MENU)
+            if previous[MENU] != (files[MENU], 0o644):
+                changes[MENU] = (files[MENU], 0o644)
         if not before or before[0] != files[DAEMON] or (manual and before[1] != 0o755):
             changes[DAEMON] = (files[DAEMON], 0o755)
         if companion and "portal_addon.py" in changes:
             changes[CATALOG] = (files[CATALOG], 0o600)
         if changes:
             publish(base, changes, previous)
-        return UPDATED if DAEMON in changes or CATALOG in changes else 0
+        return UPDATED if DAEMON in changes or MENU in changes or CATALOG in changes else 0
 
 
 if __name__ == "__main__":

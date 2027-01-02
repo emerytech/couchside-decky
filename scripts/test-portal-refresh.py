@@ -156,9 +156,9 @@ class Portal(unittest.TestCase):
     def test_interrupted_rename_rolls_back_every_companion_and_daemon(self):
         self.install()
         old = self.state()
-        self.data = payload(27)
+        self.data = {**payload(154), worker.MENU:b"pass\n"}
         replace = Path.replace
-        for target in (*worker.HELPERS, worker.DAEMON, worker.CATALOG):
+        for target in (*worker.HELPERS, worker.MENU, worker.DAEMON, worker.CATALOG):
             def interrupt_once(path, dest):
                 if dest == self.base/target and path.name.isdecimal():
                     raise OSError("simulated write failure")
@@ -176,7 +176,37 @@ class Portal(unittest.TestCase):
         for name in worker.GRID:
             self.assertEqual((self.base/name).read_bytes(), b"art")
 
+    def test_controller_upgrade_requires_matching_helper_and_preserves_prior_agent(self):
+        self.data = payload(153)
+        self.assertEqual(self.install(), worker.UPDATED)
+        old = self.state()
+        for number, helper, error in ((153, b"pass", ValueError), (154, None, ValueError),
+                                      (154, b"syntax error", SyntaxError), (154, b"", ValueError)):
+            self.data = payload(number)
+            if helper is not None:
+                self.data[worker.MENU] = helper
+            with self.assertRaises(error):
+                self.install()
+            self.assertEqual(old, self.state())
+        self.data = {**payload(154), worker.MENU:b"pass\n"}
+        dest = self.base/worker.MENU
+        dest.symlink_to(self.home/"target")
+        with self.assertRaises(ValueError):
+            self.install()
+        dest.unlink()
+        self.assertFalse((self.home/"target").exists())
+        self.assertEqual(self.install(), worker.UPDATED)
+        self.assertEqual(self.state()[worker.MENU], (b"pass\n", 0o644))
+        self.assertEqual(self.install(), 0)
+
+    def test_signed_controller_roundtrip(self):
+        self.data = {**payload(154), worker.MENU:b'raise RuntimeError("never execute")\n'}
+        self._roundtrip(154, worker.MENU)
+
     def test_signed_release_roundtrip_and_privilege_drop(self):
+        self._roundtrip(26, "portal_display.py")
+
+    def _roundtrip(self, number, repair):
         defaults = self.home/"defaults"
         defaults.mkdir()
         for name in reader.FILES:
@@ -189,14 +219,14 @@ class Portal(unittest.TestCase):
         pem = subprocess.check_output(["openssl", "pkey", "-in", str(key), "-pubout"])
         files = {Path(name).name:b"standard" for name in reader.FILES}
         files.update(self.data)
-        files["agent-version.txt"] = b"2.9.26\n"
+        files["agent-version.txt"] = f"2.9.{number}\n".encode()
         files[worker.CATALOG] = json.dumps({**json.loads(files[worker.CATALOG]), "key":sha(pem)}).encode()
         sums = self.home/"sums"
         sums.write_bytes("".join(f"{sha(v)}  {k}\n" for k,v in files.items()).encode())
         files["SHA256SUMS"] = sums.read_bytes()
         files["SHA256SUMS.sig"] = subprocess.check_output(
             ["openssl","pkeyutl","-sign","-inkey",str(key),"-rawin","-in",str(sums)])
-        release = dict(draft=False, prerelease=False, tag_name="agent-v2.9.26",
+        release = dict(draft=False, prerelease=False, tag_name=f"agent-v2.9.{number}",
                        published_at="2026-12-30T00:00:00Z")
         self.assertEqual(reader.PUBLIC_KEY, plugin.RELEASE_PUBKEY_PEM.encode())
         self.assertEqual(reader.BACKUP_KEY, plugin.RELEASE_PUBKEY_PEM_BACKUP.encode())
@@ -226,7 +256,7 @@ class Portal(unittest.TestCase):
             self.assertFalse(plugin._install_agent(self.home, pw, manual=False))
             # Simulate an existing install.sh installation missing one helper.
             # First reload restarts once. A second reload must leave it alone.
-            (self.base/"portal_display.py").unlink()
+            (self.base/repair).unlink()
             unit = self.home/"unit"
             unit.write_text("User=deck\nExecStart=/usr/bin/python3 /agent --config /cfg\n")
             systemctl = []
@@ -245,16 +275,17 @@ class Portal(unittest.TestCase):
                 plugin.Plugin()._arm_on_load()
                 plugin.Plugin()._arm_on_load()
             self.assertEqual(systemctl.count("restart"), 1)
+            self.assertEqual((self.base/repair).read_bytes(), self.data[repair])
             self.assertEqual(worker_calls, ["install", "refresh", "refresh", "refresh"])
             self.assertFalse(any(self.home.rglob("*.tar")))
-            for name in (worker.DAEMON, *worker.PORTAL, *plugin._PROOF):
+            for name in (*self.data, *plugin._PROOF):
                 target = defaults/name
                 old = target.read_bytes()
                 target.write_bytes(b"x"*len(old))
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     plugin._install_agent(self.home, pw, manual=False)
                 target.write_bytes(old)
-            (defaults/"portal_shortcut.py").unlink()
+            (defaults/repair).unlink()
             with self.assertRaises(FileNotFoundError):
                 plugin._install_agent(self.home, pw, manual=False)
             self.assertEqual(worker_calls, ["install", "refresh", "refresh", "refresh"])

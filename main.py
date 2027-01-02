@@ -168,6 +168,7 @@ def _install_saber_sounds(pdir, pw):
 
 _PORTAL = ("portal_addon.py", "portal_display.py", "portal_shortcut.py", "portal-release.json")
 _PROOF = ("portal-SHA256SUMS", "portal-SHA256SUMS.sig")
+_MENU = "controller_menu.py"
 
 
 def _bundle_file(path, limit):
@@ -180,14 +181,14 @@ def _bundle_file(path, limit):
 
 def _verified_agent(defaults):
     """The Decky archive authenticates the plugin. Recheck the Linux proof too,
-    binding every Portal helper and its catalog to the exact bundled daemon.
+    binding every helper and the Portal catalog to the exact bundled daemon.
     All inputs come from the plugin, never the user's installation directory.
     """
     defaults = Path(defaults)
     if os.path.lexists(defaults/"Couchside-Portal.tar"):
         raise ValueError("Portal runtime must not be bundled with Decky")
     files = {"couchsided.py": _bundle_file(defaults/"couchsided.py", 16 << 20)}
-    if not any(os.path.lexists(defaults/name) for name in _PORTAL + _PROOF):
+    if not any(os.path.lexists(defaults/name) for name in (*_PORTAL, *_PROOF, _MENU)):
         return files  # older agent release without Portal support
     sums = _bundle_file(defaults/_PROOF[0], 65536)
     signature = _bundle_file(defaults/_PROOF[1], 64)
@@ -202,11 +203,16 @@ def _verified_agent(defaults):
         if not match or match[2] in hashes:
             raise ValueError("Invalid signed checksum manifest")
         hashes[match[2]] = match[1]
-    for name in _PORTAL:
-        files[name] = _bundle_file(defaults/name, 2048 if name.endswith(".json") else 1 << 20)
+    if _MENU in hashes or os.path.lexists(defaults/_MENU):
+        files[_MENU] = _bundle_file(defaults/_MENU, 1 << 20)
+    if _MENU not in files or any(name in hashes or os.path.lexists(defaults/name) for name in _PORTAL):
+        for name in _PORTAL:
+            files[name] = _bundle_file(defaults/name, 2048 if name.endswith(".json") else 1 << 20)
     for name, data in files.items():
         if hashlib.sha256(data).hexdigest() != hashes.get(name):
             raise ValueError(f"Bundled service checksum mismatch: {name}")
+    if "portal-release.json" not in files:
+        return files
     catalog = json.loads(files["portal-release.json"], object_pairs_hook=list)
     if (len(catalog) != 6 or dict(catalog).get("key") != hashlib.sha256(key).hexdigest()
             or ("Couchside-Portal.tar" in hashes and
