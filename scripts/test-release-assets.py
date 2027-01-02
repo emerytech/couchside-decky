@@ -108,10 +108,46 @@ class Bundle(unittest.TestCase):
     def test_sync_all_nine_and_repeat(self):
         self.assertEqual(r.sync(self.root), "2.9.150")
         self.verify.assert_called_once_with(self.sums, b"s" * 64)
+        self.assertFalse((self.root/r.MENU).exists())
         self.assertEqual(len(self.state()), 9)
         self.assertEqual(self.state(), {p: self.files[Path(p).name] for p in r.FILES})
         self.assertEqual(self.player.stat().st_mode & 0o777, 0o755)
         self.assertEqual(r.sync(self.root), "2.9.150")
+
+    def test_signed_controller_helper_required_for_154(self):
+        self.latest_agent.return_value = dict(RELEASE, tag_name="agent-v2.9.154")
+        self.files["couchsided.py"] = b'VERSION = "2.9.154"\n'
+        self.files["agent-version.txt"] = b"2.9.154\n"
+        self.sums = self.manifest()
+        with self.assertRaisesRegex(ValueError, "unsigned asset: controller_menu"):
+            r.sync(self.root)
+        name = "controller_menu.py"
+        for data, error in ((b"", ValueError), (b"a"*(1 + (1<<20)), ValueError),
+                            (b"invalid syntax!", SyntaxError)):
+            self.files[name] = data
+            self.sums = self.manifest()
+            with self.assertRaises(error):
+                r.sync(self.root)
+        self.files[name] = b'raise RuntimeError("never execute")\n'
+        self.sums = self.manifest()
+        with patch.dict(self.files, {name:b"tampered"}), self.assertRaisesRegex(ValueError, "mismatch"):
+            r.sync(self.root)
+        dest = self.root/r.MENU
+        dest.symlink_to(self.root/"absent")
+        with self.assertRaises(ValueError):
+            r.sync(self.root)
+        dest.unlink()
+        self.assertEqual(self.state(), self.original)
+        for _ in range(2):
+            self.assertEqual(r.sync(self.root), "2.9.154")
+            self.assertEqual(dest.read_bytes(), self.files[name])
+            self.assertEqual((self.root/r.PROOF[0]).read_bytes(), self.sums)
+
+    def test_legacy_cannot_introduce_controller_helper(self):
+        self.latest_agent.return_value = dict(RELEASE, assets=[{"name":"controller_menu.py"}])
+        with self.assertRaises(ValueError):
+            r.sync(self.root)
+        self.assertEqual(self.state(), self.original)
 
     def portal(self):
         self.verify.return_value = r.PUBLIC_KEY

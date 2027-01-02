@@ -206,6 +206,32 @@ class ReleaseTest(unittest.TestCase):
                 s.authorize(old, candidate, (version, files))
         self.assertEqual(self.writes, [])
 
+    def test_controller_helper_requires_reviewed_installer_and_exact_bytes(self):
+        portal = {path: path.encode() for path in r.PORTAL_FILES}
+        menu = {r.MENU: b"verified controller helper"}
+        installer = {s.REFRESH:b"installer", "main.py":r.PUBLIC_KEY+b"# agent_refresh.py"}
+        version, core = self.bundle(self.latest)
+        files = {**core, **portal, **menu}
+        for name in ("main.py", s.REFRESH):
+            self.stage(self.prior, {**self.old, **installer, **portal}, True)
+            with patch.object(r, "agent_bundle", return_value=(version, files)):
+                for drafts in ([], [self.draft]):
+                    self.staged = drafts
+                    with self.assertRaisesRegex(ValueError, "Controller management needs a reviewed"):
+                        s.reconcile({}, self.key)
+            installer[name] += b" controller_menu.py"
+        self.stage(self.prior, {**self.old, **installer, **portal}, True)
+        self.stage(self.draft, {**self.new, **installer, **portal, **menu}, False)
+        old, candidate = s.package(self.prior, signed=True), s.package(self.draft, signed=False)
+        s.authorize(old, candidate, (version, files))
+        with patch.dict(files, {r.MENU:b"tamper"}), self.assertRaisesRegex(ValueError, "review manually"):
+            s.authorize(old, candidate, (version, files))
+        with self.assertRaisesRegex(ValueError, "missing previously signed controller"):
+            s.check_installer(candidate[2], {**core, **portal})
+        with self.assertRaisesRegex(ValueError, "incomplete signed agent"):
+            s.check_installer(old[2], {**core, **menu})
+        self.assertEqual(self.writes, [])
+
     def test_portal_needs_reviewed_installer_before_dispatch_or_signing(self):
         extras = {path: path.encode() for path in r.PORTAL_FILES}
         version, core = self.bundle(self.latest)

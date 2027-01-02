@@ -33,8 +33,10 @@ FILES = (
     "defaults/steam-grid/screensaver-logo.png",
 )
 PORTAL = ("portal_addon.py", "portal_display.py", "portal_shortcut.py", "portal-release.json")
-PORTAL_FILES = tuple("defaults/" + name for name in
-                     (*PORTAL, "portal-SHA256SUMS", "portal-SHA256SUMS.sig"))
+PROOF = ("defaults/portal-SHA256SUMS", "defaults/portal-SHA256SUMS.sig")
+PORTAL_FILES = tuple("defaults/" + name for name in PORTAL) + PROOF
+MENU = "defaults/controller_menu.py"
+COMPANIONS = (*PORTAL_FILES, MENU)
 
 
 def _get(repo, path, accept):
@@ -181,6 +183,14 @@ def agent_bundle(release):
     if _source_version(bundle["defaults/couchsided.py"]) != version(v):
         raise ValueError("agent source disagrees with release tag")
     names = {a["name"] for a in release.get("assets", ())}
+    if version(v) >= (2, 9, 154):
+        data = checked("controller_menu.py")
+        if not 0 < len(data) <= 1 << 20:
+            raise ValueError("invalid controller helper size")
+        compile(data, "controller_menu.py", "exec")
+        bundle[MENU] = data
+    elif "controller_menu.py" in hashes or "controller_menu.py" in names:
+        raise ValueError("unexpected controller helper for legacy agent")
     if {*PORTAL, "Couchside-Portal.tar"}.intersection(hashes.keys() | names):
         if not set(PORTAL).issubset(hashes):
             raise ValueError("partial or unsigned Portal release")
@@ -191,8 +201,9 @@ def agent_bundle(release):
         # release lists it in the checksum file.
         if hashes.get("Couchside-Portal.tar", meta["archive"]) != meta["archive"]:
             raise ValueError("Portal archive checksum mismatch")
-        bundle["defaults/portal-SHA256SUMS"] = sums
-        bundle["defaults/portal-SHA256SUMS.sig"] = sig
+    if MENU in bundle or "defaults/portal-release.json" in bundle:
+        bundle[PROOF[0]] = sums
+        bundle[PROOF[1]] = sig
     return v, bundle
 
 
@@ -200,17 +211,17 @@ def sync(root: Path):
     v, bundle = agent_bundle(latest_agent())
     root = root.resolve()
     current = {}
-    for path in (*FILES, *PORTAL_FILES):
+    for path in (*FILES, *COMPANIONS):
         target = root / path
         if target.resolve() != target or target.is_symlink():
             raise ValueError(f"not a regular checkout file: {path}")
-        if path in PORTAL_FILES and not target.exists():
+        if path in COMPANIONS and not target.exists():
             continue
         if not target.is_file() or target.stat().st_nlink != 1:
             raise ValueError(f"not a regular checkout file: {path}")
         current[path] = target.read_bytes()
     if set(current) - set(bundle):
-        raise ValueError("refusing to drop existing signed Portal companions")
+        raise ValueError("refusing to drop existing signed agent companions")
     installed = _source_version(current["defaults/couchsided.py"])
     if version(v) < installed:
         raise ValueError("refusing to downgrade the bundled agent")

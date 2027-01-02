@@ -5,7 +5,8 @@ release assets are inputs. A source commit, Windows release, prerelease or
 incomplete asset upload cannot by itself advance the public Decky version.
 
 1. The local worker polls GitHub. When a newer agent is ready it verifies the
-   signed checksums, version, nine core files and any Portal setup files, then sends the
+   signed checksums, version, nine core files, the controller helper for agent
+   2.9.154 or later and any Portal setup files, then sends the
    `agent-updated` repository event. The daily sync and manual workflow
    dispatch also check for changes. Leave **force** off for an ordinary retry.
 2. Actions repeats the checks, runs the plugin tests and builds the next patch
@@ -18,6 +19,20 @@ incomplete asset upload cannot by itself advance the public Decky version.
    the draft downloads, publishes and checks the public download. A retry
    after a successful upload verifies the existing signature. It never replaces
    a signature. The release check also runs after publication and daily.
+
+## Controller management
+
+Before publishing agent 2.9.154, merge the Decky installer update while
+2.9.153 is still current. Manually review, reproduce, sign and publish that
+plugin-only draft. Install reviewed copies of both pinned worker scripts
+below. The next sync can then add the signed `controller_menu.py` file
+automatically. Verify it in the published archive against the Linux manifest.
+
+The helper uses the same signed Linux manifest and detached signature as
+Portal setup. Keep their existing `portal-SHA256SUMS` names. No Portal
+runtime or activation is required. A missing or damaged installed helper is
+repaired on reload even when the daemon already has the right version.
+Agent releases through 2.9.153 continue to work without the helper.
 
 ## Optional Portal setup
 
